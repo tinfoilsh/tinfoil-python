@@ -1,5 +1,6 @@
-"""Retrieval of raw attestation documents from enclaves, and the bounded GET it is built on, which the router list
-and the gateway catalog share. Nothing here parses a document; verification belongs to the verifier."""
+"""Retrieval of raw attestation documents from enclaves, and the bounded GET it is built on, which the router
+attestation fetch and the gateway catalog share. Nothing here parses a document; verification belongs to the
+verifier."""
 
 from __future__ import annotations
 
@@ -158,6 +159,40 @@ def get_bounded(
     without user information. Each request's own timeouts are recomputed from the time left when it is sent, so
     a redirect chain cannot carry the first request's budget past the deadline. A status outside ``ok`` is a
     NetworkError, as is everything else that fails."""
+    body, _ = get_bounded_with_headers(
+        url, timeout=timeout, deadline=deadline, overall=overall, max_bytes=max_bytes, headers=headers, ok=ok
+    )
+    return body
+
+
+async def get_bounded_async(
+    url: str,
+    *,
+    timeout: TimeoutTypes,
+    deadline: float | None,
+    overall: float,
+    max_bytes: int,
+    headers: Mapping[str, str] | None = None,
+    ok: tuple[int, int] = (200, 299),
+) -> bytes:
+    """``get_bounded`` on the event loop."""
+    body, _ = await get_bounded_with_headers_async(
+        url, timeout=timeout, deadline=deadline, overall=overall, max_bytes=max_bytes, headers=headers, ok=ok
+    )
+    return body
+
+
+def get_bounded_with_headers(
+    url: str,
+    *,
+    timeout: TimeoutTypes,
+    deadline: float | None,
+    overall: float,
+    max_bytes: int,
+    headers: Mapping[str, str] | None = None,
+    ok: tuple[int, int] = (200, 299),
+) -> tuple[bytes, httpx.Headers]:
+    """``get_bounded``, which also returns the headers of the response that the body came from."""
     bound = _Deadline(overall, deadline)
     try:
         with httpx.Client(transport=_TRANSPORT, timeout=timeout, follow_redirects=False, headers=headers) as client:
@@ -173,7 +208,7 @@ def get_bounded(
                         request = _redirect(response, redirects)
                         continue
                     _check_status(response, url, ok)
-                    return _read(response.iter_bytes(), bound, url, overall, max_bytes)
+                    return _read(response.iter_bytes(), bound, url, overall, max_bytes), response.headers
                 finally:
                     response.close()
     except TinfoilError:
@@ -182,7 +217,7 @@ def get_bounded(
         raise wrap_network(err) from err
 
 
-async def get_bounded_async(
+async def get_bounded_with_headers_async(
     url: str,
     *,
     timeout: TimeoutTypes,
@@ -191,8 +226,8 @@ async def get_bounded_async(
     max_bytes: int,
     headers: Mapping[str, str] | None = None,
     ok: tuple[int, int] = (200, 299),
-) -> bytes:
-    """``get_bounded`` on the event loop."""
+) -> tuple[bytes, httpx.Headers]:
+    """``get_bounded_with_headers`` on the event loop."""
     bound = _Deadline(overall, deadline)
     try:
         async with httpx.AsyncClient(
@@ -210,7 +245,7 @@ async def get_bounded_async(
                         request = _redirect(response, redirects)
                         continue
                     _check_status(response, url, ok)
-                    return await _aread(response.aiter_bytes(), bound, url, overall, max_bytes)
+                    return await _aread(response.aiter_bytes(), bound, url, overall, max_bytes), response.headers
                 finally:
                     await response.aclose()
     except TinfoilError:
@@ -320,6 +355,8 @@ __all__ = [
     "fetch_document_at_async",
     "get_bounded",
     "get_bounded_async",
+    "get_bounded_with_headers",
+    "get_bounded_with_headers_async",
     "is_authority",
     "relay_document_url",
 ]

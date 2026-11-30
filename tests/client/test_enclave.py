@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from tests import document_builder
 from tests.client.helpers import HOST, Recorder, facts_of, fake_enclave, reporting_async, response, verification
 from tinfoil import _enclave, _fetch
 from tinfoil._enclave import (
@@ -39,6 +40,8 @@ from tinfoil.verifier import (
     VerifiedFacts,
     Verifier,
 )
+
+NONCE = bytes(32)
 
 
 def authorizer() -> Verifier:
@@ -117,7 +120,7 @@ def test_initialization_recovery(
     assert slept == [1.0] * (attempts - 1)
 
 
-def test_verify_once_does_not_retry() -> None:
+def test_verify_document_does_not_retry() -> None:
     calls = 0
 
     def fetch() -> VerifiedFacts:
@@ -126,8 +129,52 @@ def test_verify_once_does_not_retry() -> None:
         raise network_error("unavailable")
 
     with pytest.raises(NetworkError):
-        fake_enclave(fetch).verify_once()
+        fake_enclave(fetch).verify_document(b"doc", NONCE)
     assert calls == 1
+
+
+class TestVerifyDocument:
+    """``verify_document`` verifies the document that it is given, against the nonce that it is given, once, and
+    fetches nothing."""
+
+    @staticmethod
+    def enclave() -> Enclave:
+        def fetch(host: str, nonce: bytes, timeout: object, deadline: object) -> bytes:
+            pytest.fail("verify_document fetches nothing")
+
+        async def fetch_async(host: str, nonce: bytes, limit: object, deadline: object) -> bytes:
+            pytest.fail("verify_document fetches nothing")
+
+        return Enclave(HOST, Pin(repo="org/repo"), fetch_document=fetch, fetch_document_async=fetch_async)
+
+    def test_verifies_against_the_nonce_that_it_is_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        slept: list[float] = []
+        monkeypatch.setattr(time, "sleep", slept.append)
+        nonce = bytes([1]) + bytes(31)
+        _, raw = document_builder.build(nonce)
+        enclave = self.enclave()
+        with pytest.raises(AttestationError, match="challenge nonce does not match"):
+            enclave.verify_document(raw, bytes(32))
+        assert slept == [], "no retry"
+        with pytest.raises(AttestationError) as rejected:
+            enclave.verify_document(raw, nonce)
+        assert "challenge nonce" not in str(rejected.value), "the document answers the nonce, and is verified"
+        cause = rejected.value.__cause__
+        assert isinstance(cause, VerificationError)
+        assert cause.report is not None
+        assert cause.report.metadata.host == HOST, "the report names the enclave"
+        with pytest.raises(ConfigurationError):
+            enclave.verify_document(raw, nonce[:4])
+
+    @pytest.mark.asyncio
+    async def test_async(self) -> None:
+        nonce = bytes([1]) + bytes(31)
+        _, raw = document_builder.build(nonce)
+        with pytest.raises(AttestationError, match="challenge nonce does not match"):
+            await self.enclave().verify_document_async(raw, bytes(32))
+        with pytest.raises(AttestationError) as rejected:
+            await self.enclave().verify_document_async(raw, nonce)
+        assert "challenge nonce" not in str(rejected.value)
 
 
 @pytest.mark.asyncio
@@ -226,8 +273,10 @@ class TestDeadline:
             return verification("key")
 
         with pytest.raises(NetworkError, match=DEADLINE_EXCEEDED):
-            fake_enclave(fetch).verify_once(deadline=time.monotonic() + 0.02)
-        assert facts_of(fake_enclave(fetch).verify_once(deadline=time.monotonic() + 5)).code_tag == "key"
+            fake_enclave(fetch).verify_document(b"doc", NONCE, deadline=time.monotonic() + 0.02)
+        assert facts_of(fake_enclave(fetch).verify_document(b"doc", NONCE, deadline=time.monotonic() + 5)).code_tag == (
+            "key"
+        )
 
     def test_slow_check_is_refused_after_the_deadline(self) -> None:
         checked = 0
@@ -273,8 +322,10 @@ class TestDeadline:
 
         enclave = Enclave(HOST, Pin(repo="org/repo"), _fetch_async=reporting_async(fetch))
         with pytest.raises(NetworkError, match=DEADLINE_EXCEEDED):
-            await enclave.verify_once_async(deadline=time.monotonic() + 0.02)
-        assert facts_of(await enclave.verify_once_async(deadline=time.monotonic() + 5)).code_tag == "key"
+            await enclave.verify_document_async(b"doc", NONCE, deadline=time.monotonic() + 0.02)
+        assert facts_of(await enclave.verify_document_async(b"doc", NONCE, deadline=time.monotonic() + 5)).code_tag == (
+            "key"
+        )
 
 
 def test_verification_without_a_deadline_is_rejected() -> None:

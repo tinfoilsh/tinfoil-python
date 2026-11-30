@@ -276,6 +276,24 @@ class AttestedTransport(httpx.BaseTransport):
         quickly. ``deadline`` is a ``time.monotonic`` instant the attempt must finish by."""
         return self._verified(True, Enclave.verify_once, self._timeout(timeout), deadline).report
 
+    def verify_document(
+        self,
+        document: bytes,
+        nonce: bytes,
+        *,
+        timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+        deadline: float | None = None,
+    ) -> VerificationReport:
+        """Verifies ``document``, the enclave's attestation document for ``nonce``, which the caller obtained, and
+        publishes the outcome as ``reverify`` does, so that a verification that passes admits requests without
+        another. It makes one attempt, as ``Enclave.verify_document`` does. ``deadline`` is a ``time.monotonic``
+        instant the attempt must finish by."""
+
+        def verify(enclave: Enclave, **bounds: Any) -> VerificationReport:
+            return enclave.verify_document(document, nonce, **bounds)
+
+        return self._verified(True, verify, self._timeout(timeout), deadline).report
+
     def current_verification(self) -> VerificationReport | None:
         """The report of the verification that requests are bound to now, without I/O: the current verification's
         while it is fresh and has not been discarded or rejected, and otherwise None. Reports are immutable, so the
@@ -454,6 +472,22 @@ class AsyncAttestedTransport(httpx.AsyncBaseTransport):
     ) -> VerificationReport:
         """``reverify`` without a retry of a failed attempt."""
         state = await self._verified(True, Enclave.verify_once_async, self._timeout(timeout), deadline)
+        return state.report
+
+    async def verify_document(
+        self,
+        document: bytes,
+        nonce: bytes,
+        *,
+        timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+        deadline: float | None = None,
+    ) -> VerificationReport:
+        """``AttestedTransport.verify_document`` on the event loop."""
+
+        async def verify(enclave: Enclave, **bounds: Any) -> VerificationReport:
+            return await enclave.verify_document_async(document, nonce, **bounds)
+
+        state = await self._verified(True, verify, self._timeout(timeout), deadline)
         return state.report
 
     def current_verification(self) -> VerificationReport | None:

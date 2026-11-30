@@ -237,7 +237,7 @@ def test_refresh_coalesces_requests_and_explicit_verify(
         assert requests == 16
 
 
-def test_verify_once_stops_waiting_for_a_shared_refresh_at_its_deadline() -> None:
+def test_verify_document_stops_waiting_for_a_shared_refresh_at_its_deadline() -> None:
     """A caller that joins a refresh another caller owns waits no longer than its own deadline: it leaves with
     the deadline error while the refresh goes on and completes for its owner."""
     started = threading.Event()
@@ -265,7 +265,7 @@ def test_verify_once_stops_waiting_for_a_shared_refresh_at_its_deadline() -> Non
     assert started.wait(5)
     begun = time.monotonic()
     with pytest.raises(NetworkError, match=DEADLINE_EXCEEDED):
-        keyed.verify_once(deadline=begun + 0.1)
+        keyed.verify_document(b"doc", bytes(32), deadline=begun + 0.1)
     assert time.monotonic() - begun < 2.0, "the wait ended at the deadline, not at the refresh's end"
     assert not release.is_set(), "the owner's refresh is still running"
     release.set()
@@ -278,7 +278,7 @@ def test_verify_once_stops_waiting_for_a_shared_refresh_at_its_deadline() -> Non
 
 
 @pytest.mark.asyncio
-async def test_async_verify_once_stops_waiting_for_a_shared_refresh_at_its_deadline() -> None:
+async def test_async_verify_document_stops_waiting_for_a_shared_refresh_at_its_deadline() -> None:
     release = asyncio.Event()
     attempts = 0
 
@@ -296,7 +296,7 @@ async def test_async_verify_once_stops_waiting_for_a_shared_refresh_at_its_deadl
     assert attempts == 1
     begun = time.monotonic()
     with pytest.raises(NetworkError, match=DEADLINE_EXCEEDED):
-        await keyed.verify_once(deadline=begun + 0.1)
+        await keyed.verify_document(b"doc", bytes(32), deadline=begun + 0.1)
     assert time.monotonic() - begun < 2.0
     assert not owner.done(), "the owner's refresh survives the joining caller's deadline"
     release.set()
