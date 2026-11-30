@@ -172,10 +172,18 @@ def test_router_discovery_through_a_router_attestation_relay() -> None:
 
 @pytest.mark.asyncio
 async def test_async_router_discovery_through_a_router_attestation_relay() -> None:
-    router = await AsyncRouterHTTPClient.create(
-        transport=EHBP(), fetch_router_attestation=RouterAttestationRelay("https://atc.tinfoil.sh")
-    )
+    relay = RouterAttestationRelay("https://atc.tinfoil.sh")
+    proposed: list[str] = []
+
+    async def fetch_router(nonce: bytes, exclude: list[str]) -> tuple[str, bytes]:
+        host, document = await relay.fetch_async(nonce, exclude)
+        proposed.append(host)
+        return host, document
+
+    router = await AsyncRouterHTTPClient.create(transport=EHBP(), fetch_router_attestation=fetch_router)
     try:
+        assert proposed, "the endpoint proposed a router"
+        assert router.enclave == proposed[-1], "the client uses the router that the relay proposed"
         current = router.current_verification()
         assert current is not None
         assert current.metadata.host == router.enclave
