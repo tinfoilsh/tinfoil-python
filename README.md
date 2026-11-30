@@ -156,24 +156,24 @@ The proxy URL is where the proxy is mounted, not the API's base URL: the OpenAI 
 
 ## Reaching only your own origin
 
-An attestation document and the router list are fetched directly by default: from each enclave, and from `https://atc.tinfoil.sh/routers`. A client that may reach only one origin, such as one behind a strict content security policy, or one that should not reveal its IP address to enclaves, fetches them through relays on that origin instead, beside an EHBP proxy for the requests themselves:
+By default, a client fetches attestation documents directly from enclaves, and the router client fetches each candidate router, together with that router's attestation document, from `https://atc.tinfoil.sh/router-attestation`. A client that may reach only one origin, such as one behind a strict content security policy, or one that should not reveal its IP address to enclaves, fetches them through relays on that origin instead, beside an EHBP proxy for the requests themselves:
 
 ```python
 import os
 
-from tinfoil import EHBP, AttestationRelay, OpenAIClient, RouterHTTPClient, RouterListRelay
+from tinfoil import EHBP, AttestationRelay, OpenAIClient, RouterAttestationRelay, RouterHTTPClient
 
 http_client = RouterHTTPClient(
     transport=EHBP(proxy_url="https://app.example.com/tinfoil"),
     fetch_attestation=AttestationRelay("https://app.example.com/attestation"),
-    fetch_router_list=RouterListRelay("https://app.example.com/atc"),
+    fetch_router_attestation=RouterAttestationRelay("https://app.example.com/atc"),
 )
 client = OpenAIClient(http_client, api_key=os.environ["TINFOIL_API_KEY"])
 ```
 
-The attestation relay serves `GET {url}/.well-known/tinfoil-attestation?nonce=...&enclave=...` by forwarding it to the enclave that `enclave` names, and the router-list relay serves `GET {url}/routers` by forwarding it to `https://atc.tinfoil.sh/routers`. Relay URLs follow the proxy URL's rules (HTTPS, or HTTP to a loopback address) and are checked when the client is created. `EnclaveHTTPClient` takes `fetch_attestation` too.
+The attestation relay serves `GET {url}/.well-known/tinfoil-attestation?nonce=...&enclave=...` by forwarding it to the enclave that `enclave` names and returning the body unchanged. The router attestation relay serves `GET {url}/router-attestation?nonce=...[&exclude=...]` by forwarding it to `https://atc.tinfoil.sh/router-attestation` with the same query, and returning the status, the body and the `Tinfoil-Router-Host` header unchanged; a relay on another origin than the page that uses it exposes that header with `Access-Control-Expose-Headers`. Relay URLs follow the proxy URL's rules (HTTPS, or HTTP to a loopback address) and are checked when the client is created. `EnclaveHTTPClient` takes `fetch_attestation` too.
 
-`fetch_attestation` and `fetch_router_list` also take your own callables: `fetch_attestation(host, nonce)` returns the raw document, and `fetch_router_list()` the candidate hosts; the asynchronous clients take `async` callables. Neither is trusted. The client verifies every document as it verifies one that it fetched itself, so a fetcher can make verification fail but cannot make an enclave pass; discovery shuffles the list, verifies each router that it tries and falls back to `inference.tinfoil.sh`. An exception from a document fetcher is a `NetworkError` caused by it, unless it already is a client error, such as an `AttestationError`, which passes through unchanged; an exception from a router-list fetcher counts as an empty list. Since a document does not name the host that serves it, the list source is trusted not to name a host that would relay another router's attestation: with EHBP, that host would see the request headers, the API key included, although not the sealed bodies.
+`fetch_attestation` and `fetch_router_attestation` also take your own callables: `fetch_attestation(host, nonce)` returns the raw document, and `fetch_router_attestation(nonce, exclude)` returns `(host, document)`, a router that `exclude` doesn't name and its document for `nonce`; the asynchronous clients take `async` callables. Neither is trusted. The client verifies every document as it verifies one that it fetched itself, so a fetcher can make verification fail but cannot make an enclave pass. During discovery, a candidate's document comes from `fetch_router_attestation`, with a fresh nonce for each candidate; a router that fails verification is added to `exclude` for the next call, and a router fetch that fails ends discovery with the fallback, `inference.tinfoil.sh`, as do 30 seconds of discovery. `fetch_attestation` obtains the documents of the fallback and of the chosen router whenever it is verified again. An exception from a document fetcher is a `NetworkError` caused by it, unless it already is a client error, such as an `AttestationError`, which passes through unchanged; an exception from a router attestation fetcher is a failed fetch, which is not reported. Since a document does not name the host that serves it, the router source is trusted not to pair a host with another router's document: with EHBP, that host would see the request headers, the API key included, although not the sealed bodies.
 
 ## The gateway
 
@@ -259,7 +259,7 @@ http_client = EnclaveHTTPClient(
 
 ## Errors
 
-The client raises three errors, and the category alone says what to do: `ConfigurationError` for invalid options or a closed client (fix the caller), `NetworkError` when attestation material or the router list could not be fetched (retry later), and `AttestationError` when the enclave could not be trusted (do not proceed). All three subclass `TinfoilError`; `str(err)` is the message and `err.category` names the category. They reach a call on the OpenAI client as themselves, not wrapped in the `openai` package's `APIConnectionError`, and `max_retries` does not retry them: the `openai` package retries only the errors of its own HTTP stack. Its own errors pass through unchanged and are re-exported from `tinfoil`, so one import covers both.
+The client raises three errors, and the category alone says what to do: `ConfigurationError` for invalid options or a closed client (fix the caller), `NetworkError` when attestation material could not be fetched (retry later), and `AttestationError` when the enclave could not be trusted (do not proceed). All three subclass `TinfoilError`; `str(err)` is the message and `err.category` names the category. They reach a call on the OpenAI client as themselves, not wrapped in the `openai` package's `APIConnectionError`, and `max_retries` does not retry them: the `openai` package retries only the errors of its own HTTP stack. Its own errors pass through unchanged and are re-exported from `tinfoil`, so one import covers both.
 
 ```python
 import os
