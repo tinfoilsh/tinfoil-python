@@ -269,13 +269,6 @@ class AttestedTransport(httpx.BaseTransport):
         failure keeps it."""
         return self._verified(True, Enclave.verify, self._timeout(timeout), None).report
 
-    def verify_once(
-        self, *, timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT, deadline: float | None = None
-    ) -> VerificationReport:
-        """``reverify`` without a retry of a failed attempt, so a caller trying several enclaves moves on
-        quickly. ``deadline`` is a ``time.monotonic`` instant the attempt must finish by."""
-        return self._verified(True, Enclave.verify_once, self._timeout(timeout), deadline).report
-
     def verify_document(
         self,
         document: bytes,
@@ -465,13 +458,6 @@ class AsyncAttestedTransport(httpx.AsyncBaseTransport):
         """Verifies again even if the current verification is still valid, and returns the new report. An
         AttestationError discards the current verification, as for ``AttestedTransport.reverify``."""
         state = await self._verified(True, Enclave.verify_async, self._timeout(timeout), None)
-        return state.report
-
-    async def verify_once(
-        self, *, timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT, deadline: float | None = None
-    ) -> VerificationReport:
-        """``reverify`` without a retry of a failed attempt."""
-        state = await self._verified(True, Enclave.verify_once_async, self._timeout(timeout), deadline)
         return state.report
 
     async def verify_document(

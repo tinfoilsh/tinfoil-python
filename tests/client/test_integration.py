@@ -21,12 +21,14 @@ from tinfoil import (
     ModelPin,
     OpenAIClient,
     RepoPin,
+    RouterAttestationRelay,
     RouterHTTPClient,
     Transport,
     create_async_client,
     create_client,
     fetch_catalog,
 )
+from tinfoil._fetch import fetch_document
 from tinfoil.verifier import STEP_PASSED, VerifiedFacts
 
 pytestmark = pytest.mark.integration
@@ -139,6 +141,46 @@ def test_router_discovery() -> None:
         assert last is not None
         assert client.base_url == f"https://{client.enclave}/"
         assert client.ensure_verified() is last
+
+
+def test_router_discovery_through_a_router_attestation_relay() -> None:
+    """Tinfoil's endpoint serves the relay protocol's router path, so a relay helper pointed at it proposes the
+    router that the client keeps; the candidate's document comes with it, and re-verification goes through
+    ``fetch_attestation``."""
+    relay = RouterAttestationRelay("https://atc.tinfoil.sh")
+    proposed: list[str] = []
+    fetched: list[str] = []
+
+    def fetch_router(nonce: bytes, exclude: list[str]) -> tuple[str, bytes]:
+        host, document = relay.fetch(nonce, exclude)
+        proposed.append(host)
+        return host, document
+
+    def fetch_attestation(host: str, nonce: bytes) -> bytes:
+        fetched.append(host)
+        return fetch_document(host, "", nonce)
+
+    with RouterHTTPClient(
+        transport=EHBP(), fetch_attestation=fetch_attestation, fetch_router_attestation=fetch_router
+    ) as client:
+        assert proposed, "the endpoint proposed a router"
+        assert client.enclave == proposed[-1], "the client uses the router that the relay proposed"
+        assert fetched == [], "the candidate's document came with it"
+        client.reverify()
+        assert fetched == [client.enclave], "re-verification goes through fetch_attestation"
+
+
+@pytest.mark.asyncio
+async def test_async_router_discovery_through_a_router_attestation_relay() -> None:
+    router = await AsyncRouterHTTPClient.create(
+        transport=EHBP(), fetch_router_attestation=RouterAttestationRelay("https://atc.tinfoil.sh")
+    )
+    try:
+        current = router.current_verification()
+        assert current is not None
+        assert current.metadata.host == router.enclave
+    finally:
+        await router.close()
 
 
 def test_gateway() -> None:

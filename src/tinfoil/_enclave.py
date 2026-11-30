@@ -55,7 +55,6 @@ verifier never returns."""
 _LOG = logging.getLogger("tinfoil")
 
 VERIFICATION_RETRIES = 1
-CANDIDATE_VERIFICATION_RETRIES = 0
 VERIFICATION_RETRY_DELAY = 1.0
 
 Fetch = Callable[[], VerificationReport]
@@ -164,17 +163,6 @@ class Enclave:
         ``retried`` before the retry starts; the outcome of the last attempt is the result."""
         return self._verify(VERIFICATION_RETRIES, timeout, deadline, retried, None)
 
-    def verify_once(
-        self,
-        *,
-        timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT,
-        deadline: float | None = None,
-        retried: Retried | None = None,
-    ) -> VerificationReport:
-        """``verify`` without the retry, so a caller trying several enclaves moves on quickly. It never calls
-        ``retried``."""
-        return self._verify(CANDIDATE_VERIFICATION_RETRIES, timeout, deadline, retried, None)
-
     def verify_document(
         self,
         document: bytes,
@@ -200,16 +188,6 @@ class Enclave:
     ) -> VerificationReport:
         """``verify`` on the event loop."""
         return await self._verify_async(VERIFICATION_RETRIES, timeout, deadline, retried, None)
-
-    async def verify_once_async(
-        self,
-        *,
-        timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT,
-        deadline: float | None = None,
-        retried: Retried | None = None,
-    ) -> VerificationReport:
-        """``verify_once`` on the event loop."""
-        return await self._verify_async(CANDIDATE_VERIFICATION_RETRIES, timeout, deadline, retried, None)
 
     async def verify_document_async(
         self,

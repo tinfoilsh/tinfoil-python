@@ -1,111 +1,199 @@
-"""Discovery of Tinfoil's router: the first router from Tinfoil's router list that verifies, and otherwise the
-fallback host, which is left to be verified on first use."""
+"""Discovery of Tinfoil's router: each candidate router comes together with its attestation document for a fresh
+nonce, a candidate that fails verification is excluded from the next fetch, and a failed fetch or the deadline ends
+discovery with the fallback host, which is left to be verified on first use."""
 
 from __future__ import annotations
 
-import json
-import secrets
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from urllib.parse import quote
+
+import httpx
 
 from tinfoil._enclave import AsyncDocumentFetch, DocumentFetch, Enclave
-from tinfoil._errors import ConfigurationError, TinfoilError, network_error
-from tinfoil._fetch import get_bounded, get_bounded_async
+from tinfoil._errors import ConfigurationError, TinfoilError, configuration_error, network_error
+from tinfoil._fetch import (
+    FETCH_TIMEOUT,
+    MAX_DOCUMENT_BYTES,
+    get_bounded_with_headers,
+    get_bounded_with_headers_async,
+    is_authority,
+)
+from tinfoil._sdkinfo import attestation_headers
 from tinfoil._transport import AsyncAttestedTransport, AttestedTransport
 from tinfoil._types import DEFAULT_HTTP_TIMEOUT, OnVerificationAttempt, TimeoutTypes, VerificationCheck
-from tinfoil.verifier import Pin, Verifier
+from tinfoil.verifier import NONCE_SIZE, Pin, Verifier, random_nonce
 
 
-class MisusedRouterListFetcher(ConfigurationError):
-    """A router-list fetcher of the wrong kind for its client, such as a synchronous callable on an asynchronous
-    client. Unlike the fetcher's own failures, which count as an empty list, discovery reports it."""
+class MisusedRouterAttestationFetcher(ConfigurationError):
+    """A router attestation fetcher of the wrong kind for its client, such as a synchronous callable that returns an
+    awaitable. Unlike the fetcher's own failures, which are failed fetches, discovery reports it."""
 
 
 # Tinfoil owns the router's name in both namespaces.
 DEFAULT_ROUTER_NAME = "tinfoilsh/confidential-model-router"
 DEFAULT_ROUTER_PIN = Pin(repo=DEFAULT_ROUTER_NAME, project=DEFAULT_ROUTER_NAME)
 """The pin every router is verified against."""
-DEFAULT_ROUTER_URL = "https://atc.tinfoil.sh/routers"
-"""Where the router list is fetched from."""
+DEFAULT_ROUTER_BASE_URL = "https://atc.tinfoil.sh"
+"""Tinfoil's router endpoint, which serves candidate routers under ``ROUTER_ATTESTATION_PATH``."""
+ROUTER_ATTESTATION_PATH = "router-attestation"
+"""The path, under the endpoint's or a relay's URL, that serves a candidate router and its document."""
+HOST_HEADER = "Tinfoil-Router-Host"
+"""The response header that names the router whose document a router fetch returns."""
 FALLBACK_HOST = "inference.tinfoil.sh"
-"""The router used when the list is empty or no router on it verifies in time."""
-ROUTER_FETCH_TIMEOUT = 30.0
+"""The router used when a router fetch fails or no candidate verifies in time."""
 DISCOVERY_TIMEOUT = 30.0
-"""Bounds the router list fetch and every probe together, so a long list of unreachable routers cannot hold up a
-client before it falls back."""
-MAX_ROUTER_BYTES = 32 << 20
+"""Bounds every router fetch and verification together, so that a run of routers that fail cannot hold up a client
+before it falls back."""
 
 
-RouterList = Callable[[TimeoutTypes, "float | None"], Sequence[str]]
-"""How discovery obtains the candidate list: ``(timeout, deadline)`` to the hosts. Any error counts as an empty
-list, except a ``MisusedRouterListFetcher``, which discovery reports."""
-AsyncRouterList = Callable[[TimeoutTypes, "float | None"], Awaitable[Sequence[str]]]
+RouterFetch = Callable[[bytes, list[str], TimeoutTypes, "float | None"], tuple[str, bytes]]
+"""How discovery obtains a candidate: ``(nonce, exclude, timeout, deadline)`` to the router's host and its document
+for ``nonce``. Any error is a failed fetch, except a ``MisusedRouterAttestationFetcher``, which discovery reports."""
+AsyncRouterFetch = Callable[[bytes, list[str], TimeoutTypes, "float | None"], Awaitable[tuple[str, bytes]]]
 
 
-def relay_list_url(relay_url: str) -> str:
-    """Where a router-list relay at ``relay_url``, a checked URL, serves the list: ``/routers`` joined under the
-    relay's path, whether or not it ends with a slash."""
-    return relay_url.removesuffix("/") + "/routers"
+def router_attestation_url(base_url: str, nonce: bytes, exclude: Sequence[str]) -> str:
+    """Where a candidate router is fetched from the router endpoint at ``base_url``, a checked URL:
+    ``ROUTER_ATTESTATION_PATH`` joined under its path, whether or not that ends with a slash, with ``nonce`` in
+    lowercase hex and, when ``exclude`` is not empty, the excluded hosts, each query-escaped and joined by commas.
+    Raises ValueError for a nonce of the wrong size."""
+    if len(nonce) != NONCE_SIZE:
+        raise ValueError(f"nonce must be {NONCE_SIZE} bytes, got {len(nonce)}")
+    url = f"{base_url.removesuffix('/')}/{ROUTER_ATTESTATION_PATH}?nonce={nonce.hex()}"
+    if exclude:
+        url += "&exclude=" + ",".join(quote(host, safe="") for host in exclude)
+    return url
 
 
-def fetch_routers(
-    *, timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT, deadline: float | None = None, url: str = DEFAULT_ROUTER_URL
-) -> list[str]:
-    """The router list at ``url``, bounded the same way an attestation fetch is: discovery runs before anything is
-    verified, so an unresponsive or oversized reply must not stall client construction or exhaust memory. Raises
-    NetworkError for a reply that is not a JSON array of strings."""
-    body = get_bounded(
-        url,
-        timeout=timeout,
-        deadline=deadline,
-        overall=ROUTER_FETCH_TIMEOUT,
-        max_bytes=MAX_ROUTER_BYTES,
-    )
-    return parse_routers(body)
+def check_router_host(host: object) -> str:
+    """``host`` if it is a host name with an optional port that forms an HTTPS origin with nothing else: no scheme,
+    user information, path, query or fragment, and no whitespace, control character or percent-encoding. Raises
+    ValueError otherwise."""
+    if not isinstance(host, str) or not host:
+        raise ValueError(f"router fetch named no router: missing {HOST_HEADER}")
+    if not is_authority(host) or "%" in host or any(c.isspace() or not c.isprintable() for c in host):
+        raise ValueError(f"invalid router host {host!r}: want a host with an optional port")
+    return host
 
 
-async def fetch_routers_async(
-    *, timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT, deadline: float | None = None, url: str = DEFAULT_ROUTER_URL
-) -> list[str]:
-    """``fetch_routers`` on the event loop."""
-    body = await get_bounded_async(
-        url,
-        timeout=timeout,
-        deadline=deadline,
-        overall=ROUTER_FETCH_TIMEOUT,
-        max_bytes=MAX_ROUTER_BYTES,
-    )
-    return parse_routers(body)
-
-
-def parse_routers(body: bytes) -> list[str]:
-    """The router list in ``body``, which must be a JSON array of strings."""
+def _url(base_url: str, nonce: bytes, exclude: Sequence[str]) -> str:
     try:
-        routers = json.loads(body)
-    except (ValueError, RecursionError) as err:
-        # Nesting deep enough to exhaust the decoder's recursion is as malformed as any other reply.
-        raise network_error(f"decoding router list: {err}") from err
-    if not isinstance(routers, list) or not all(isinstance(router, str) for router in routers):
-        raise network_error("decoding router list: want a JSON array of strings")
-    return routers
+        return router_attestation_url(base_url, nonce, exclude)
+    except ValueError as err:
+        raise configuration_error(err) from err
 
 
-def shuffled(routers: object) -> list[str]:
-    """A uniformly shuffled copy of the untrusted list ``routers``, so that clients spread across routers rather
-    than all choosing the first; the caller's list is not modified. Anything but a sequence of strings counts as an
-    empty list."""
-    if isinstance(routers, str | bytes) or not isinstance(routers, Sequence):
-        return []
-    copied = list(routers)
-    if not all(isinstance(router, str) for router in copied):
-        return []
-    _shuffle(copied)
-    return copied
+def _host_of(headers: httpx.Headers) -> str:
+    try:
+        return check_router_host(headers.get(HOST_HEADER))
+    except ValueError as err:
+        raise network_error(err) from err
 
 
-def _shuffle(routers: list[str]) -> None:
-    """Shuffles ``routers`` in place, uniformly, with the operating system's random source. A test seam."""
-    secrets.SystemRandom().shuffle(routers)
+def fetch_router_attestation(
+    nonce: bytes,
+    exclude: Sequence[str] = (),
+    *,
+    base_url: str = DEFAULT_ROUTER_BASE_URL,
+    timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT,
+    deadline: float | None = None,
+) -> tuple[str, bytes]:
+    """A candidate router, other than the hosts in ``exclude``, and its document for ``nonce``, fetched from the
+    router endpoint at ``base_url``, a checked URL, with the SDK identity headers. It applies the bounds of an
+    attestation fetch: ``FETCH_TIMEOUT`` seconds or ``deadline``, whichever comes first, a body of at most
+    ``MAX_DOCUMENT_BYTES``, and no redirect to a URL that is not HTTPS. A missing or invalid ``HOST_HEADER`` is a
+    NetworkError, as is any other failure to fetch; a URL that cannot be built is a ConfigurationError."""
+    body, headers = get_bounded_with_headers(
+        _url(base_url, nonce, exclude),
+        timeout=timeout,
+        deadline=deadline,
+        overall=FETCH_TIMEOUT,
+        max_bytes=MAX_DOCUMENT_BYTES,
+        headers=attestation_headers(),
+    )
+    return _host_of(headers), body
+
+
+async def fetch_router_attestation_async(
+    nonce: bytes,
+    exclude: Sequence[str] = (),
+    *,
+    base_url: str = DEFAULT_ROUTER_BASE_URL,
+    timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT,
+    deadline: float | None = None,
+) -> tuple[str, bytes]:
+    """``fetch_router_attestation`` on the event loop."""
+    body, headers = await get_bounded_with_headers_async(
+        _url(base_url, nonce, exclude),
+        timeout=timeout,
+        deadline=deadline,
+        overall=FETCH_TIMEOUT,
+        max_bytes=MAX_DOCUMENT_BYTES,
+        headers=attestation_headers(),
+    )
+    return _host_of(headers), body
+
+
+def _fetch_from_tinfoil(
+    nonce: bytes, exclude: list[str], timeout: TimeoutTypes, deadline: float | None
+) -> tuple[str, bytes]:
+    return fetch_router_attestation(nonce, exclude, timeout=timeout, deadline=deadline)
+
+
+async def _fetch_from_tinfoil_async(
+    nonce: bytes, exclude: list[str], timeout: TimeoutTypes, deadline: float | None
+) -> tuple[str, bytes]:
+    return await fetch_router_attestation_async(nonce, exclude, timeout=timeout, deadline=deadline)
+
+
+def _checked(candidate: tuple[str, bytes], excluded: Sequence[str], deadline: float) -> tuple[str, bytes]:
+    """``candidate`` if it names a valid host that ``excluded`` does not name, compared without regard to case,
+    with a document of at most ``MAX_DOCUMENT_BYTES``, and arrived before ``deadline``. Raises ValueError
+    otherwise: the fetch failed."""
+    host, document = candidate
+    check_router_host(host)
+    if any(host.casefold() == other.casefold() for other in excluded):
+        raise ValueError(f"router fetch named {host}, which discovery excluded")
+    if len(document) > MAX_DOCUMENT_BYTES:
+        raise ValueError("router attestation document exceeds the size limit")
+    if time.monotonic() >= deadline:
+        raise ValueError("router fetch returned after discovery's deadline")
+    return host, document
+
+
+def _fallback(
+    verifier: Verifier | None,
+    check: VerificationCheck | None,
+    on_verification_attempt: OnVerificationAttempt | None,
+    fetch_document: DocumentFetch | None,
+    fetch_document_async: AsyncDocumentFetch | None,
+) -> Enclave:
+    return Enclave(
+        FALLBACK_HOST,
+        DEFAULT_ROUTER_PIN,
+        verifier=verifier,
+        verification_check=check,
+        on_verification_attempt=on_verification_attempt,
+        fetch_document=fetch_document,
+        fetch_document_async=fetch_document_async,
+    )
+
+
+def _candidate(
+    host: str, fallback: Enclave, check: VerificationCheck | None, notify: OnVerificationAttempt | None
+) -> Enclave:
+    """The enclave of the candidate router ``host``, verified like the fallback. Its later verifications fetch its
+    document as the fallback's are fetched, never through the router fetch."""
+    return Enclave(
+        host,
+        fallback.pin,
+        verifier=fallback.verifier,
+        verification_check=check,
+        on_verification_attempt=notify,
+        fetch_document=fallback.fetch_document,
+        fetch_document_async=fallback.fetch_document_async,
+    )
 
 
 def discover(
@@ -114,51 +202,52 @@ def discover(
     new_transport: Callable[[Enclave], AttestedTransport],
     *,
     timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT,
-    list_routers: RouterList | None = None,
+    fetch_router: RouterFetch | None = None,
     fetch_document: DocumentFetch | None = None,
     on_verification_attempt: OnVerificationAttempt | None = None,
 ) -> AttestedTransport:
-    """The transport ``new_transport`` makes for the first router from the router list, in random order, that
-    verifies under ``verifier`` and passes ``check``, and otherwise for the fallback host, which it leaves to be
-    verified on first use. None selects the default policy and accepts every router. ``list_routers`` replaces the
-    fetch of Tinfoil's list, and any error from it counts as an empty list, except a ``MisusedRouterListFetcher``, which
-    is raised; ``fetch_document`` obtains every
-    candidate's and the fallback's documents. It stops trying routers after ``DISCOVERY_TIMEOUT`` seconds.
-    ``on_verification_attempt`` is called for each router that discovery tries, and for the fallback and the chosen
-    router whenever they are verified, each with its own host."""
-    fallback = Enclave(
-        FALLBACK_HOST,
-        DEFAULT_ROUTER_PIN,
-        verifier=verifier,
-        verification_check=check,
-        on_verification_attempt=on_verification_attempt,
-        fetch_document=fetch_document,
-    )
+    """The transport that ``new_transport`` makes for the first candidate router that verifies under ``verifier``
+    and passes ``check``, and otherwise for the fallback host, which it leaves to be verified on first use. None
+    selects the default policy and accepts every router.
+
+    Each candidate comes from ``fetch_router``, or from Tinfoil's router
+    endpoint, with a fresh nonce and the hosts that discovery has rejected so
+    far, and its document is verified against that nonce as the document of
+    the host that the fetch named. A rejected candidate is excluded from the
+    next fetch. A fetch that fails, that names no valid host or that names a
+    host that was excluded ends discovery with the fallback, as does
+    ``DISCOVERY_TIMEOUT``, which bounds every fetch and verification
+    together; a ``MisusedRouterAttestationFetcher`` is raised. An interruption
+    ends discovery with it, without a fallback. The transport that it returns
+    for a candidate keeps that candidate's verification, so that the client
+    does not verify it again. ``fetch_document`` obtains the documents of the
+    fallback and of the chosen router whenever it is verified again.
+    ``on_verification_attempt`` is called for each candidate that discovery
+    verifies, and for the fallback and the chosen router whenever they are
+    verified, each with its own host.
+    """
+    fallback = _fallback(verifier, check, on_verification_attempt, fetch_document, None)
+    fetch = fetch_router or _fetch_from_tinfoil
     deadline = time.monotonic() + DISCOVERY_TIMEOUT
-    try:
-        if list_routers is None:
-            listed: object = fetch_routers(timeout=timeout, deadline=deadline)
-        else:
-            listed = list_routers(timeout, deadline)
-    except MisusedRouterListFetcher:
-        raise
-    except Exception:
-        # The list only proposes candidates; whatever fails, discovery falls back.
-        listed = []
-    routers = shuffled(listed)
-    for router in routers:
-        if time.monotonic() >= deadline:
-            break
-        enclave = _candidate(router, fallback, check, on_verification_attempt)
-        if enclave is None:
-            continue
-        # The candidate keeps the verification, so the client doesn't repeat it, and a router whose keys the
-        # mode can't use is skipped.
-        candidate = new_transport(enclave)
+    excluded: list[str] = []
+    while time.monotonic() < deadline:
+        nonce = random_nonce()
         try:
-            candidate.verify_once(timeout=timeout, deadline=deadline)
+            host, document = _checked(fetch(nonce, list(excluded), timeout, deadline), excluded, deadline)
+        except MisusedRouterAttestationFetcher:
+            raise
+        except Exception:
+            # A failed fetch ends discovery: the endpoint already tries a second router when the first fails to
+            # serve its document.
+            break
+        # The candidate keeps the verification, so the client doesn't repeat it, and a router whose keys the
+        # mode can't use is rejected.
+        candidate = new_transport(_candidate(host, fallback, check, on_verification_attempt))
+        try:
+            candidate.verify_document(document, nonce, timeout=timeout, deadline=deadline)
         except TinfoilError:
             candidate.close()
+            excluded.append(host)
             continue
         except BaseException:
             # An interruption ends discovery; the candidate in flight must not outlive it.
@@ -174,42 +263,30 @@ async def discover_async(
     new_transport: Callable[[Enclave], AsyncAttestedTransport],
     *,
     timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT,
-    list_routers: AsyncRouterList | None = None,
+    fetch_router: AsyncRouterFetch | None = None,
     fetch_document: AsyncDocumentFetch | None = None,
     on_verification_attempt: OnVerificationAttempt | None = None,
 ) -> AsyncAttestedTransport:
     """``discover`` on the event loop. The task's cancellation ends discovery with it, without a fallback, and
-    closes the candidate it was probing."""
-    fallback = Enclave(
-        FALLBACK_HOST,
-        DEFAULT_ROUTER_PIN,
-        verifier=verifier,
-        verification_check=check,
-        on_verification_attempt=on_verification_attempt,
-        fetch_document_async=fetch_document,
-    )
+    closes the candidate that it was verifying."""
+    fallback = _fallback(verifier, check, on_verification_attempt, None, fetch_document)
+    fetch = fetch_router or _fetch_from_tinfoil_async
     deadline = time.monotonic() + DISCOVERY_TIMEOUT
-    try:
-        if list_routers is None:
-            listed: object = await fetch_routers_async(timeout=timeout, deadline=deadline)
-        else:
-            listed = await list_routers(timeout, deadline)
-    except MisusedRouterListFetcher:
-        raise
-    except Exception:
-        listed = []
-    routers = shuffled(listed)
-    for router in routers:
-        if time.monotonic() >= deadline:
-            break
-        enclave = _candidate(router, fallback, check, on_verification_attempt)
-        if enclave is None:
-            continue
-        candidate = new_transport(enclave)
+    excluded: list[str] = []
+    while time.monotonic() < deadline:
+        nonce = random_nonce()
         try:
-            await candidate.verify_once(timeout=timeout, deadline=deadline)
+            host, document = _checked(await fetch(nonce, list(excluded), timeout, deadline), excluded, deadline)
+        except MisusedRouterAttestationFetcher:
+            raise
+        except Exception:
+            break
+        candidate = new_transport(_candidate(host, fallback, check, on_verification_attempt))
+        try:
+            await candidate.verify_document(document, nonce, timeout=timeout, deadline=deadline)
         except TinfoilError:
             await candidate.aclose()
+            excluded.append(host)
             continue
         except BaseException:
             await candidate.aclose()
@@ -218,42 +295,21 @@ async def discover_async(
     return new_transport(fallback)
 
 
-def _candidate(
-    router: str,
-    fallback: Enclave,
-    check: VerificationCheck | None,
-    on_verification_attempt: OnVerificationAttempt | None,
-) -> Enclave | None:
-    """``router`` as an enclave verified like the fallback, or None for an entry that is not a host: the list is
-    untrusted, so a malformed entry is skipped rather than failing discovery."""
-    try:
-        return Enclave(
-            router,
-            fallback.pin,
-            verifier=fallback.verifier,
-            verification_check=check,
-            on_verification_attempt=on_verification_attempt,
-            fetch_document=fallback.fetch_document,
-            fetch_document_async=fallback.fetch_document_async,
-        )
-    except ConfigurationError:
-        return None
-
-
 __all__ = [
+    "DEFAULT_ROUTER_BASE_URL",
     "DEFAULT_ROUTER_NAME",
     "DEFAULT_ROUTER_PIN",
-    "DEFAULT_ROUTER_URL",
     "DISCOVERY_TIMEOUT",
     "FALLBACK_HOST",
-    "AsyncRouterList",
-    "MisusedRouterListFetcher",
-    "RouterList",
+    "HOST_HEADER",
+    "ROUTER_ATTESTATION_PATH",
+    "AsyncRouterFetch",
+    "MisusedRouterAttestationFetcher",
+    "RouterFetch",
+    "check_router_host",
     "discover",
     "discover_async",
-    "fetch_routers",
-    "fetch_routers_async",
-    "parse_routers",
-    "relay_list_url",
-    "shuffled",
+    "fetch_router_attestation",
+    "fetch_router_attestation_async",
+    "router_attestation_url",
 ]

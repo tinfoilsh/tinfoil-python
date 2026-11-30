@@ -53,11 +53,11 @@ if TYPE_CHECKING:
     from tinfoil._errors import AttestationError, ConfigurationError, NetworkError, TinfoilError, tinfoil_error
     from tinfoil._fetchers import (
         AsyncAttestationFetcher,
-        AsyncRouterListFetcher,
+        AsyncRouterAttestationFetcher,
         AttestationFetcher,
         AttestationRelay,
-        RouterListFetcher,
-        RouterListRelay,
+        RouterAttestationFetcher,
+        RouterAttestationRelay,
     )
     from tinfoil._gateway import (
         DEFAULT_GATEWAY_URL,
@@ -117,8 +117,8 @@ __all__ = [
     "AsyncOpenAIClient",
     "AsyncOpenAICopyOptions",
     "AsyncOpenAIOptions",
+    "AsyncRouterAttestationFetcher",
     "AsyncRouterHTTPClient",
-    "AsyncRouterListFetcher",
     "AttestationError",
     "AttestationFetcher",
     "AttestationRelay",
@@ -149,9 +149,9 @@ __all__ = [
     "RateLimitError",
     "ReplicaVerification",
     "RepoPin",
+    "RouterAttestationFetcher",
+    "RouterAttestationRelay",
     "RouterHTTPClient",
-    "RouterListFetcher",
-    "RouterListRelay",
     "SignedBy",
     "TimeoutTypes",
     "TinfoilError",
@@ -211,11 +211,11 @@ _MODULE_OF: dict[str, str] = {
             "tinfoil._fetchers",
             (
                 "AsyncAttestationFetcher",
-                "AsyncRouterListFetcher",
+                "AsyncRouterAttestationFetcher",
                 "AttestationFetcher",
                 "AttestationRelay",
-                "RouterListFetcher",
-                "RouterListRelay",
+                "RouterAttestationFetcher",
+                "RouterAttestationRelay",
             ),
         ),
         (

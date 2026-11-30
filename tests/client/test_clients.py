@@ -50,16 +50,22 @@ Handler = Callable[[httpx.Request], httpx.Response]
 ATTESTATION_PATH = "/.well-known/tinfoil-attestation"
 PINS = {"m": ModelPin("tinfoilsh/m")}
 """Pins the model that the gateway tests' catalogs list."""
+REJECT = b"reject:"
+"""Begins the document that the router endpoint serves for a router whose verification fails."""
 
 
 class Network:
     """The network every client reaches: attestation documents are JSON ``{"key": ..., "deadline": ...}`` that
-    the patched verifier turns into a verification; everything else is answered by ``handler``."""
+    the patched verifier turns into a verification; Tinfoil's router endpoint proposes the first of ``routers``
+    that the request does not exclude, with its document, which the verifier rejects with the router's entry in
+    ``documents`` when that is an exception, and answers 503 when none is left; everything else is answered by
+    ``handler``."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.requests: list[httpx.Request] = []
         self.documents: dict[str, VerifiedFacts | Exception] = {}
         self.pins: list[Pin] = []
+        self.routers: list[str] = []
         self.handler: Handler = lambda _: response(200, b"ok")
         self.ehbp = EHBPServer()
         for module, name in (
@@ -79,10 +85,21 @@ class Network:
             if isinstance(document, Exception):
                 raise document
             return response(200, document.code_tag.encode())
+        if request.url.host == "atc.tinfoil.sh" and request.url.path == "/router-attestation":
+            excluded = request.url.params.get("exclude", "").split(",")
+            for host in self.routers:
+                if host not in excluded:
+                    served = self.documents.get(host)
+                    body = served.code_tag.encode() if isinstance(served, VerifiedFacts) else REJECT + host.encode()
+                    return response(200, body, {_router.HOST_HEADER: host})
+            return response(503)
         return self.handler(request)
 
     def verify(self, doc: bytes, nonce: bytes, pin: Pin) -> VerificationReport:
         self.pins.append(pin)
+        if doc.startswith(REJECT):
+            rejection = self.documents.get(doc[len(REJECT) :].decode())
+            raise rejection if isinstance(rejection, Exception) else AttestationError("document fails verification")
         for document in self.documents.values():
             if isinstance(document, VerifiedFacts) and document.code_tag.encode() == doc:
                 return report_of(document)
@@ -109,7 +126,6 @@ class Network:
 
 @pytest.fixture
 def network(monkeypatch: pytest.MonkeyPatch) -> Network:
-    monkeypatch.setattr(_router, "_shuffle", lambda routers: None)  # keep the router list in order
     return Network(monkeypatch)
 
 
@@ -420,7 +436,6 @@ class TestRouterClient:
             RouterHTTPClient(transport="ehbp")  # type: ignore[arg-type]
 
     def test_discovers_and_verifies_the_fallback(self, network: Network) -> None:
-        network.handler = lambda _: response(200, b"[]")
         with pytest.raises(NetworkError):
             RouterHTTPClient(transport=EHBP())
         assert network.hosts() == ["atc.tinfoil.sh", _router.FALLBACK_HOST, _router.FALLBACK_HOST], (
@@ -428,7 +443,7 @@ class TestRouterClient:
         )
 
     def test_keeps_the_first_router_that_verifies(self, network: Network) -> None:
-        network.handler = lambda _: response(200, b'["a.example", "b.example"]')
+        network.routers = ["a.example", "b.example"]
         chosen = network.serve("b.example")
         client = RouterHTTPClient(transport=EHBP("http://localhost:8080/v1/"), user_cache_secret="s")
         assert client.enclave == "b.example"
@@ -439,8 +454,8 @@ class TestRouterClient:
         )
         assert last_facts(client) is chosen
         assert client.base_url == "http://localhost:8080/v1/"
-        assert network.hosts() == ["atc.tinfoil.sh", "a.example", "b.example"], (
-            "a candidate is probed once and the chosen one not again"
+        assert network.hosts() == ["atc.tinfoil.sh", "atc.tinfoil.sh"], (
+            "each candidate's document comes with it, and the chosen one is not verified again"
         )
         for target in (
             "https://localhost:8080/v1/models",
@@ -453,10 +468,8 @@ class TestRouterClient:
         client.close()
 
     def test_failed_reverify_verifies_the_same_router_again(self, network: Network) -> None:
-        listed = response(200, b'["a.example", "b.example"]')
-        network.handler = lambda request: (
-            listed if request.url.host == "atc.tinfoil.sh" else network.ehbp.handle(request)
-        )
+        network.routers = ["a.example", "b.example"]
+        network.handler = network.ehbp.handle
         network.serve("b.example", tag="first")
         client = RouterHTTPClient(transport=EHBP(), user_cache_secret="s")
         assert client.enclave == "b.example"
@@ -689,7 +702,7 @@ async def test_async_clients(network: Network) -> None:
     assert facts_of(await client.ensure_verified()) is second
     await client.close()
 
-    network.handler = lambda _: response(200, b'["router.example"]')
+    network.routers = ["router.example"]
     network.serve("router.example")
     router = await AsyncRouterHTTPClient.create(transport=EHBP(), user_cache_secret="s")
     assert router.enclave == "router.example"
@@ -905,7 +918,7 @@ class TestVerificationReports:
         client.close()
 
     def test_router_discovery_reports_each_router(self, network: Network) -> None:
-        network.handler = lambda _: response(200, b'["a.example", "b.example"]')
+        network.routers = ["a.example", "b.example"]
         network.documents["a.example"] = NetworkError("a.example is down")
         chosen = network.serve("b.example")
         attempts = Attempts()
@@ -1048,7 +1061,7 @@ async def test_async_clients_report_every_attempt(network: Network, monkeypatch:
     assert len(attempts.calls) == 4
     await client.close()
 
-    network.handler = lambda _: response(200, b'["a.example", "b.example"]')
+    network.routers = ["a.example", "b.example"]
     network.documents["a.example"] = NetworkError("a.example is down")
     chosen = network.serve("b.example")
     routers = Attempts()
@@ -1089,7 +1102,7 @@ def test_a_raising_callback_changes_no_outcome(network: Network, caplog: pytest.
     assert last_facts(client) is document
     assert "on_verification_attempt callback for enclave.example raised" in caplog.text
     client.close()
-    network.handler = lambda _: response(200, b'["a.example"]')
+    network.routers = ["a.example"]
     chosen = network.serve("a.example")
     router = RouterHTTPClient(transport=EHBP(), user_cache_secret="s", on_verification_attempt=boom)
     assert router.enclave == "a.example", "the router that verified is kept"
@@ -1282,7 +1295,7 @@ class TestReportHost:
         client.close()
 
     def test_router_discovery_names_each_router(self, network: Network, monkeypatch: pytest.MonkeyPatch) -> None:
-        network.handler = lambda _: response(200, b'["a.example", "b.example"]')
+        network.routers = ["a.example", "b.example"]
         network.serve("a.example")
         network.serve("b.example")
 
