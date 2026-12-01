@@ -69,10 +69,11 @@ def router_attestation_url(base_url: str, nonce: bytes, exclude: Sequence[str]) 
 def check_router_host(host: object) -> str:
     """``host`` if it is the one spelling that a router host has, and otherwise raises ValueError: a DNS name or IPv4
     address, of labels of ASCII letters, digits and ``-`` separated by single dots, with no empty label or trailing
-    dot, each label at most 63 characters and the name at most 253; or an IPv6 address in brackets in its canonical
-    RFC 5952 form, compared without regard to case, with no zone. Either may be followed by ``:`` and a port from 1
-    to 65535 in decimal digits with no leading zero. Nothing else is accepted, so that an excluded router cannot come
-    back under another spelling, such as one with percent-encoding."""
+    dot, each label at most 63 characters and the name at most 253, where a name whose last label is all digits or
+    begins with ``0x`` must be an IPv4 address in dotted decimal with no leading zeros; or an IPv6 address in
+    brackets in its canonical RFC 5952 form, compared without regard to case, with no zone. Either may be followed
+    by ``:`` and a port from 1 to 65535 in decimal digits with no leading zero. Nothing else is accepted, so that an
+    excluded router cannot come back under another spelling, such as one with percent-encoding."""
     if not isinstance(host, str) or not host:
         raise ValueError(f"router fetch named no router: missing {HOST_HEADER}")
     if not _is_router_host(host):
@@ -101,7 +102,26 @@ def _is_router_host(host: str) -> bool:
             return False
     if len(name) > 253:
         return False
-    return all(0 < len(label) <= 63 and set(label) <= _LABEL_CHARACTERS for label in name.split("."))
+    labels = name.split(".")
+    if not all(0 < len(label) <= 63 and set(label) <= _LABEL_CHARACTERS for label in labels):
+        return False
+    # URL parsers read a name whose last label is a number as an IPv4 address in several spellings, such as 127.1
+    # or 0x7f.0.0.1, so such a name must be an IPv4 address in dotted decimal.
+    last = labels[-1]
+    if _is_digits(last) or last[:2].lower() == "0x":
+        return _is_dotted_decimal(labels)
+    return True
+
+
+def _is_digits(value: str) -> bool:
+    return bool(value) and all("0" <= c <= "9" for c in value)
+
+
+def _is_dotted_decimal(labels: list[str]) -> bool:
+    """Whether ``labels`` are the four octets of an IPv4 address, each from 0 to 255 with no leading zero."""
+    return len(labels) == 4 and all(
+        _is_digits(octet) and (octet == "0" or octet[0] != "0") and int(octet) <= 255 for octet in labels
+    )
 
 
 def _is_canonical_ipv6(literal: str) -> bool:

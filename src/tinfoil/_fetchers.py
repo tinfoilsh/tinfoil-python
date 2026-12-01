@@ -54,7 +54,8 @@ with a list of the hosts that it has rejected so far, in the order that it
 rejected them; it returns ``(host, document)``: the host of a router that
 the list does not name, and the bytes of that router's document for the
 nonce. A router host has one spelling: a DNS name or IPv4 address of ASCII
-letters, digits and ``-`` in dot-separated labels, or an IPv6 address in
+letters, digits and ``-`` in dot-separated labels, where a name that ends in
+a number must be four decimal octets without leading zeros, or an IPv6 address in
 brackets in its canonical RFC 5952 form, with an optional port from 1 to
 65535 without leading zeros; percent-encoding, commas and trailing dots are
 refused, so that an excluded router cannot come back under another name. Discovery verifies the document against
