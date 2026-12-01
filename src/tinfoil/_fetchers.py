@@ -158,8 +158,8 @@ class RouterAttestationRelay:
     ) -> tuple[str, bytes]:
         """A candidate router, other than the hosts in ``exclude``, and its document for ``nonce``, fetched through
         the relay, as ``(host, document)``. A failure to fetch them, including an error status, a body over 32 MiB,
-        or a missing or invalid ``Tinfoil-Router-Host`` header, is a NetworkError; an invalid relay URL or nonce is
-        a ConfigurationError."""
+        or a missing, repeated or invalid ``Tinfoil-Router-Host`` header, is a NetworkError; an invalid relay URL
+        or nonce is a ConfigurationError."""
         base_url = validate_proxy_url(self.url, ROUTER_ATTESTATION_RELAY_URL)
         return fetch_router_attestation(nonce, exclude, base_url=base_url, timeout=timeout, deadline=deadline)
 

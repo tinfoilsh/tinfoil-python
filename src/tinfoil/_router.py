@@ -85,8 +85,13 @@ def _url(base_url: str, nonce: bytes, exclude: Sequence[str]) -> str:
 
 
 def _host_of(headers: httpx.Headers) -> str:
+    """The router host that ``headers`` name. A repeated ``HOST_HEADER`` is refused even when its values agree,
+    rather than left to fail the host check once httpx joins them with commas."""
+    values = headers.get_list(HOST_HEADER)
+    if len(values) > 1:
+        raise network_error(f"router fetch repeated {HOST_HEADER}")
     try:
-        return check_router_host(headers.get(HOST_HEADER))
+        return check_router_host(values[0] if values else None)
     except ValueError as err:
         raise network_error(err) from err
 
@@ -102,8 +107,9 @@ def fetch_router_attestation(
     """A candidate router, other than the hosts in ``exclude``, and its document for ``nonce``, fetched from the
     router endpoint at ``base_url``, a checked URL, with the SDK identity headers. It applies the bounds of an
     attestation fetch: ``FETCH_TIMEOUT`` seconds or ``deadline``, whichever comes first, a body of at most
-    ``MAX_DOCUMENT_BYTES``, and no redirect to a URL that is not HTTPS. A missing or invalid ``HOST_HEADER`` is a
-    NetworkError, as is any other failure to fetch; a URL that cannot be built is a ConfigurationError."""
+    ``MAX_DOCUMENT_BYTES``, and no redirect to a URL that is not HTTPS. A missing, repeated or invalid
+    ``HOST_HEADER`` is a NetworkError, as is any other failure to fetch; a URL that cannot be built is a
+    ConfigurationError."""
     body, headers = get_bounded_with_headers(
         _url(base_url, nonce, exclude),
         timeout=timeout,

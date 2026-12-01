@@ -183,6 +183,16 @@ class TestFetch:
         with pytest.raises(NetworkError):
             fetch_router_attestation(NONCE)
 
+    @pytest.mark.parametrize(
+        "hosts",
+        [["a.example", "b.example"], ["router.example", "router.example"]],
+        ids=["two different hosts", "the same host twice"],
+    )
+    def test_refuses_a_repeated_host_header(self, atc: Recorder, hosts: list[str]) -> None:
+        atc.handler = lambda _: httpx.Response(200, content=b"document", headers=[(HOST_HEADER, h) for h in hosts])
+        with pytest.raises(NetworkError, match=f"repeated {HOST_HEADER}"):
+            fetch_router_attestation(NONCE)
+
     def test_refuses_insecure_redirects(self, atc: Recorder) -> None:
         for location, refused in (
             ("https://mirror.example/router-attestation", False),

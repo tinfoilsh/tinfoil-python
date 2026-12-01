@@ -147,9 +147,18 @@ class TestRelayURLs:
             response(503, b"", {HOST_HEADER: "router.example"}),
             response(200, b"document"),
             routed("https://router.example/"),
+            httpx.Response(200, content=b"document", headers=[(HOST_HEADER, "a.example"), (HOST_HEADER, "b.example")]),
+            httpx.Response(200, content=b"document", headers=[(HOST_HEADER, "a.example"), (HOST_HEADER, "a.example")]),
             httpx.Response(302, headers={"Location": "http://relay.example/elsewhere"}),
         ],
-        ids=["error status", "missing host", "invalid host", "insecure redirect"],
+        ids=[
+            "error status",
+            "missing host",
+            "invalid host",
+            "two different hosts",
+            "the same host twice",
+            "insecure redirect",
+        ],
     )
     def test_a_relayed_router_goes_through_the_same_rules(self, direct: Recorder, answer: httpx.Response) -> None:
         direct.handler = lambda _: answer
