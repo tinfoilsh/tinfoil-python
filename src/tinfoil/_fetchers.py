@@ -56,8 +56,9 @@ the list does not name, and the bytes of that router's document for the
 nonce. A router host has one spelling: a DNS name or IPv4 address of ASCII
 letters, digits and ``-`` in dot-separated labels, where a name that ends in
 a number must be four decimal octets without leading zeros, or an IPv6 address in
-brackets in its canonical RFC 5952 form, with an optional port from 1 to
-65535 without leading zeros; percent-encoding, commas and trailing dots are
+brackets in its canonical RFC 5952 form that is not IPv4-mapped, with an
+optional port from 1 to 65535 without leading zeros other than the default
+443, which is left out; percent-encoding, commas and trailing dots are
 refused, so that an excluded router cannot come back under another name. Discovery verifies the document against
 the nonce as the document of ``host``, so the fetcher only proposes a
 candidate: it can make verification fail, but it cannot make a router pass

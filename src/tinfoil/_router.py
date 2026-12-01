@@ -71,8 +71,9 @@ def check_router_host(host: object) -> str:
     address, of labels of ASCII letters, digits and ``-`` separated by single dots, with no empty label or trailing
     dot, each label at most 63 characters and the name at most 253, where a name whose last label is all digits or
     begins with ``0x`` must be an IPv4 address in dotted decimal with no leading zeros; or an IPv6 address in
-    brackets in its canonical RFC 5952 form, compared without regard to case, with no zone. Either may be followed
-    by ``:`` and a port from 1 to 65535 in decimal digits with no leading zero. Nothing else is accepted, so that an
+    brackets in its canonical RFC 5952 form, compared without regard to case, with no zone, that is not
+    IPv4-mapped. Either may be followed by ``:`` and a port from 1 to 65535 in decimal digits with no leading zero,
+    other than the default 443, which is left out. Nothing else is accepted, so that an
     excluded router cannot come back under another spelling, such as one with percent-encoding."""
     if not isinstance(host, str) or not host:
         raise ValueError(f"router fetch named no router: missing {HOST_HEADER}")
@@ -125,22 +126,27 @@ def _is_dotted_decimal(labels: list[str]) -> bool:
 
 
 def _is_canonical_ipv6(literal: str) -> bool:
-    """Whether ``literal`` is an IPv6 address without a zone in its canonical RFC 5952 text, ignoring case. An
-    IPv4-mapped address is canonical with its IPv4 part in dotted decimal, whatever form ``ipaddress`` prints."""
+    """Whether ``literal`` is an IPv6 address without a zone in its canonical RFC 5952 text, ignoring case, that is
+    not IPv4-mapped: URL parsers write a mapped address's canonical form differently, so it has no one spelling."""
     if "%" in literal:
         return False
     try:
         address = ipaddress.IPv6Address(literal)
     except ValueError:
         return False
-    mapped = address.ipv4_mapped
-    canonical = f"::ffff:{mapped}" if mapped is not None else address.compressed
-    return literal.lower() == canonical
+    return address.ipv4_mapped is None and literal.lower() == address.compressed
 
 
 def _is_port(port: str) -> bool:
-    """Whether ``port`` is a port from 1 to 65535 in ASCII decimal digits with no leading zero."""
-    return 0 < len(port) <= 5 and port[0] != "0" and all("0" <= c <= "9" for c in port) and int(port) <= 65535
+    """Whether ``port`` is a port from 1 to 65535 in ASCII decimal digits with no leading zero, other than 443, the
+    default, which a router host leaves out so that it has one spelling."""
+    return (
+        port != "443"
+        and 0 < len(port) <= 5
+        and port[0] != "0"
+        and all("0" <= c <= "9" for c in port)
+        and int(port) <= 65535
+    )
 
 
 def _url(base_url: str, nonce: bytes, exclude: Sequence[str]) -> str:
