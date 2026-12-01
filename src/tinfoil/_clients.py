@@ -32,15 +32,15 @@ from tinfoil._enclave import Enclave, new_verifier
 from tinfoil._errors import ConfigurationError
 from tinfoil._fetchers import (
     AsyncAttestationFetcher,
-    AsyncRouterListFetcher,
+    AsyncRouterAttestationFetcher,
     AttestationFetcher,
     AttestationRelay,
-    RouterListFetcher,
-    RouterListRelay,
+    RouterAttestationFetcher,
+    RouterAttestationRelay,
     async_document_fetch,
-    async_router_list,
+    async_router_fetch,
     sync_document_fetch,
-    sync_router_list,
+    sync_router_fetch,
 )
 from tinfoil._gateway import (
     DEFAULT_GATEWAY_URL,
@@ -421,14 +421,22 @@ class AsyncEnclaveHTTPClient(_AsyncAttestedClient):
 class RouterHTTPClient(_AttestedClient):
     """An ``httpx`` client whose requests reach only the attested router it discovered.
 
-    The constructor checks its options before any network I/O, then tries
-    the routers on Tinfoil's router list, in random order, for at most 30
-    seconds and keeps the first that verifies, falling back to
-    ``inference.tinfoil.sh``, which it verifies before returning. It
-    discovers again each time it is called. ``fetch_router_list``, a
-    ``RouterListFetcher`` callable or a ``RouterListRelay``, replaces the
-    fetch of Tinfoil's list; ``fetch_attestation`` obtains the documents of
-    every router that discovery tries and of the fallback.
+    The constructor checks its options before any network I/O, then
+    discovers a router: it keeps the first candidate router that passes
+    verification, and otherwise falls back to ``inference.tinfoil.sh``,
+    which it verifies before returning. Candidates come from
+    ``https://atc.tinfoil.sh/router-attestation``, each together with its
+    attestation document for a fresh nonce; a candidate that fails
+    verification is excluded from the next fetch. A fetch that fails ends
+    discovery with the fallback, as do 30 seconds of discovery. It
+    discovers again each time it is called, and verifies its router again
+    by itself, without discovery, when the verification expires or is
+    rejected. ``fetch_router_attestation``, a ``RouterAttestationFetcher``
+    callable or a ``RouterAttestationRelay``, replaces the fetch from
+    Tinfoil's endpoint; ``fetch_attestation`` obtains the documents of the
+    fallback and of the chosen router whenever it is verified again, never
+    those of the candidates. An interruption, such as ``KeyboardInterrupt``,
+    ends discovery with it rather than fall back.
     An ``EHBP`` proxy URL forwards requests to the router that discovery
     chooses. ``policy`` applies on top of the
     router's fixed trust, its own repository. ``user_cache_secret`` empty selects a random secret that is
@@ -449,12 +457,12 @@ class RouterHTTPClient(_AttestedClient):
         on_verification_attempt: OnVerificationAttempt | None = None,
         user_cache_secret: str | None = None,
         fetch_attestation: AttestationFetcher | AttestationRelay | None = None,
-        fetch_router_list: RouterListFetcher | RouterListRelay | None = None,
+        fetch_router_attestation: RouterAttestationFetcher | RouterAttestationRelay | None = None,
         timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT,
     ) -> None:
         resolved, proxy_url = resolve_transport(transport)
         fetch_document = sync_document_fetch(fetch_attestation)
-        list_routers = sync_router_list(fetch_router_list)
+        fetch_router = sync_router_fetch(fetch_router_attestation)
         verifier = new_verifier(None, policy)
         mode = mode_for(resolved)
         secret = _cachesecret.resolve(user_cache_secret)
@@ -463,7 +471,7 @@ class RouterHTTPClient(_AttestedClient):
             verification_check,
             lambda enclave: AttestedTransport(enclave, mode, timeout=timeout),
             timeout=timeout,
-            list_routers=list_routers,
+            fetch_router=fetch_router,
             fetch_document=fetch_document,
             on_verification_attempt=on_verification_attempt,
         )
@@ -477,7 +485,9 @@ class RouterHTTPClient(_AttestedClient):
 
 
 class AsyncRouterHTTPClient(_AsyncAttestedClient):
-    """``RouterHTTPClient`` for asyncio, built with ``await AsyncRouterHTTPClient.create(...)``."""
+    """``RouterHTTPClient`` for asyncio, built with ``await AsyncRouterHTTPClient.create(...)``, which takes an
+    ``AsyncRouterAttestationFetcher`` or a ``RouterAttestationRelay`` for ``fetch_router_attestation``. Cancelling
+    ``create`` ends discovery with the cancellation rather than fall back."""
 
     def __init__(self, *, _attested: _AsyncAttested | None = None) -> None:
         if _attested is None:
@@ -494,12 +504,12 @@ class AsyncRouterHTTPClient(_AsyncAttestedClient):
         on_verification_attempt: OnVerificationAttempt | None = None,
         user_cache_secret: str | None = None,
         fetch_attestation: AsyncAttestationFetcher | AttestationRelay | None = None,
-        fetch_router_list: AsyncRouterListFetcher | RouterListRelay | None = None,
+        fetch_router_attestation: AsyncRouterAttestationFetcher | RouterAttestationRelay | None = None,
         timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT,
     ) -> Self:
         resolved, proxy_url = resolve_transport(transport)
         fetch_document = async_document_fetch(fetch_attestation)
-        list_routers = async_router_list(fetch_router_list)
+        fetch_router = async_router_fetch(fetch_router_attestation)
         verifier = new_verifier(None, policy)
         mode = async_mode_for(resolved)
         secret = _cachesecret.resolve(user_cache_secret)
@@ -508,7 +518,7 @@ class AsyncRouterHTTPClient(_AsyncAttestedClient):
             verification_check,
             lambda enclave: AsyncAttestedTransport(enclave, mode, timeout=timeout),
             timeout=timeout,
-            list_routers=list_routers,
+            fetch_router=fetch_router,
             fetch_document=fetch_document,
             on_verification_attempt=on_verification_attempt,
         )

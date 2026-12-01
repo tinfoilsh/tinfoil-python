@@ -20,8 +20,8 @@ DEFAULT_HTTP_TIMEOUT: httpx.Timeout = httpx.Timeout(600.0, connect=5.0)
 """The timeout a client applies when none is given: five seconds to connect and ten minutes for each read, write
 and pool wait, which is what the ``openai`` package applies to inference requests by default. It is the
 ``httpx`` timeout of ``http_client``, whose requests may stream a long completion, and of the client's own
-attestation fetches, which are also bounded as a whole: an attestation document and the router list within
-30 seconds, the gateway catalog within 10 seconds."""
+attestation fetches, which are also bounded as a whole: an attestation document, alone or together with a
+candidate router, within 30 seconds, the gateway catalog within 10 seconds."""
 
 VerificationCheck: TypeAlias = Callable[[VerifiedFacts], None]
 """A caller's check of the verified facts of a verification that passed the verifier, called before the client uses

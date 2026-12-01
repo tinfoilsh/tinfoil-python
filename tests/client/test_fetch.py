@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from tests.client.helpers import Recorder, response
-from tinfoil import _fetch, _gateway, _router
+from tinfoil import _fetch, _gateway
 from tinfoil._errors import ConfigurationError, NetworkError
 from tinfoil._fetch import (
     MAX_DOCUMENT_BYTES,
@@ -318,11 +318,11 @@ def test_fetch_caps_each_operation_at_the_time_left() -> None:
 
 
 def test_default_timeout_is_bounded_by_the_overall_deadlines() -> None:
-    """The default read timeout is long enough for a streamed completion; a document, router-list or catalog
-    fetch is still bounded by its own overall deadline, which caps every operation at the time left."""
+    """The default read timeout is long enough for a streamed completion; a document, router attestation or
+    catalog fetch is still bounded by its own overall deadline, which caps every operation at the time left."""
     assert DEFAULT_HTTP_TIMEOUT.read == 600.0
     assert DEFAULT_HTTP_TIMEOUT.connect == 5.0
-    for overall in (_fetch.FETCH_TIMEOUT, _router.ROUTER_FETCH_TIMEOUT, _gateway.CATALOG_FETCH_TIMEOUT):
+    for overall in (_fetch.FETCH_TIMEOUT, _gateway.CATALOG_FETCH_TIMEOUT):
         capped = _fetch._Deadline(overall, None).timeout(DEFAULT_HTTP_TIMEOUT)
         assert capped.connect == 5.0
         for wait in (capped.read, capped.write, capped.pool):

@@ -269,12 +269,25 @@ class AttestedTransport(httpx.BaseTransport):
         failure keeps it."""
         return self._verified(True, Enclave.verify, self._timeout(timeout), None).report
 
-    def verify_once(
-        self, *, timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT, deadline: float | None = None
+    def verify_document(
+        self,
+        document: bytes,
+        nonce: bytes,
+        *,
+        timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+        deadline: float | None = None,
     ) -> VerificationReport:
-        """``reverify`` without a retry of a failed attempt, so a caller trying several enclaves moves on
-        quickly. ``deadline`` is a ``time.monotonic`` instant the attempt must finish by."""
-        return self._verified(True, Enclave.verify_once, self._timeout(timeout), deadline).report
+        """Verifies ``document``, the enclave's attestation document for ``nonce``, which the caller obtained, and
+        publishes the outcome as ``reverify`` does, so that a verification that passes admits requests without
+        another. It makes one attempt, as ``Enclave.verify_document`` does, and never shares another caller's
+        refresh: it waits for one in progress, then verifies ``document`` itself, so that the report that it
+        returns is always that of ``document``. ``deadline`` is a ``time.monotonic`` instant the attempt, and any
+        such wait, must finish by."""
+
+        def verify(enclave: Enclave, **bounds: Any) -> VerificationReport:
+            return enclave.verify_document(document, nonce, **bounds)
+
+        return self._verified(True, verify, self._timeout(timeout), deadline, exclusive=True).report
 
     def current_verification(self) -> VerificationReport | None:
         """The report of the verification that requests are bound to now, without I/O: the current verification's
@@ -304,12 +317,19 @@ class AttestedTransport(httpx.BaseTransport):
         return self.timeout if isinstance(timeout, UseClientDefault) else timeout
 
     def _verified(
-        self, force: bool, verify: VerifyMethod, timeout: TimeoutTypes, deadline: float | None
+        self,
+        force: bool,
+        verify: VerifyMethod,
+        timeout: TimeoutTypes,
+        deadline: float | None,
+        *,
+        exclusive: bool = False,
     ) -> _State[RetiringTransport]:
         """A valid state, refreshing it first when ``force`` is set or the current one is invalid. Concurrent
         callers share one refresh, including its failure; a caller with a ``deadline`` stops waiting for a
         refresh another caller runs once the deadline passes, with the NetworkError its own attempt would raise,
-        and the refresh goes on for the others."""
+        and the refresh goes on for the others. An ``exclusive`` caller shares no refresh: it waits for another
+        caller's refresh to end, whatever its outcome, and then runs ``verify`` itself."""
         while True:
             with self._lock:
                 if self._closed:
@@ -337,6 +357,8 @@ class AttestedTransport(httpx.BaseTransport):
             else:
                 if not refresh.done.wait(_time_left(deadline)):
                     raise NetworkError(DEADLINE_EXCEEDED)
+                if exclusive:
+                    continue
                 if refresh.error is not None:
                     raise refresh.error
             # A request can reject the new state before this caller wakes, so
@@ -449,11 +471,20 @@ class AsyncAttestedTransport(httpx.AsyncBaseTransport):
         state = await self._verified(True, Enclave.verify_async, self._timeout(timeout), None)
         return state.report
 
-    async def verify_once(
-        self, *, timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT, deadline: float | None = None
+    async def verify_document(
+        self,
+        document: bytes,
+        nonce: bytes,
+        *,
+        timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+        deadline: float | None = None,
     ) -> VerificationReport:
-        """``reverify`` without a retry of a failed attempt."""
-        state = await self._verified(True, Enclave.verify_once_async, self._timeout(timeout), deadline)
+        """``AttestedTransport.verify_document`` on the event loop."""
+
+        async def verify(enclave: Enclave, **bounds: Any) -> VerificationReport:
+            return await enclave.verify_document_async(document, nonce, **bounds)
+
+        state = await self._verified(True, verify, self._timeout(timeout), deadline, exclusive=True)
         return state.report
 
     def current_verification(self) -> VerificationReport | None:
@@ -482,8 +513,15 @@ class AsyncAttestedTransport(httpx.AsyncBaseTransport):
         return self.timeout if isinstance(timeout, UseClientDefault) else timeout
 
     async def _verified(
-        self, force: bool, verify: AsyncVerifyMethod, timeout: TimeoutTypes, deadline: float | None
+        self,
+        force: bool,
+        verify: AsyncVerifyMethod,
+        timeout: TimeoutTypes,
+        deadline: float | None,
+        *,
+        exclusive: bool = False,
     ) -> _State[AsyncRetiringTransport]:
+        """``AttestedTransport._verified`` on the event loop."""
         while True:
             if self._closed:
                 raise ConfigurationError(CLIENT_CLOSED)
@@ -491,6 +529,7 @@ class AsyncAttestedTransport(httpx.AsyncBaseTransport):
             if state is not None and state.valid() and not force:
                 return state
             refresh = self._refresh
+            joined = refresh is not None and exclusive
             if refresh is None:
                 refresh = self._refresh = asyncio.create_task(self._refresh_once(verify, timeout, deadline))
                 refresh.add_done_callback(self._refresh_done)
@@ -505,6 +544,12 @@ class AsyncAttestedTransport(httpx.AsyncBaseTransport):
                     raise
                 # The wait ended because close cancelled the refresh, not because this caller was cancelled:
                 # the next pass refuses the closed transport.
+                continue
+            except Exception:
+                if joined:
+                    continue
+                raise
+            if joined:
                 continue
             force = False
 

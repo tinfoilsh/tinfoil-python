@@ -45,8 +45,9 @@ class ConfigurationError(TinfoilError):
 
 class NetworkError(TinfoilError):
     """The client could not reach what it needed: a network failure, a timeout or an HTTP error status while
-    fetching attestation material, the router list or the gateway catalog, or a gateway that keeps routing a
-    request away from its enclave. Retry later."""
+    fetching attestation material or the gateway catalog, or a gateway that keeps routing a request away from
+    its enclave. A failure to fetch a candidate router during discovery is not an error: discovery falls back.
+    Retry later."""
 
     category = "network"
 

@@ -55,11 +55,10 @@ verifier never returns."""
 _LOG = logging.getLogger("tinfoil")
 
 VERIFICATION_RETRIES = 1
-CANDIDATE_VERIFICATION_RETRIES = 0
 VERIFICATION_RETRY_DELAY = 1.0
 
 Fetch = Callable[[], VerificationReport]
-"""A test seam: replaces fetching and verifying a document."""
+"""A test seam: replaces obtaining and verifying a document, including one passed to ``verify_document``."""
 AsyncFetch = Callable[[], Awaitable[VerificationReport]]
 Retried = Callable[[TinfoilError], None]
 """Called with each failed attempt that a verification retries, before the retry starts."""
@@ -162,18 +161,23 @@ class Enclave:
         attempt, the fetch, the verification and the check included, and no retry starts once it has passed: an
         attempt that completes after it is a NetworkError. Each attempt that fails and is retried is passed to
         ``retried`` before the retry starts; the outcome of the last attempt is the result."""
-        return self._verify(VERIFICATION_RETRIES, timeout, deadline, retried)
+        return self._verify(VERIFICATION_RETRIES, timeout, deadline, retried, None)
 
-    def verify_once(
+    def verify_document(
         self,
+        document: bytes,
+        nonce: bytes,
         *,
         timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT,
         deadline: float | None = None,
         retried: Retried | None = None,
     ) -> VerificationReport:
-        """``verify`` without the retry, so a caller trying several enclaves moves on quickly. It never calls
-        ``retried``."""
-        return self._verify(CANDIDATE_VERIFICATION_RETRIES, timeout, deadline, retried)
+        """Verify ``document``, the enclave's attestation document for ``nonce``, which the caller obtained, such as
+        a router that discovery fetched together with its document. It runs the steps that ``verify`` runs on a
+        document that it fetched itself, and its report is the same, but it makes one attempt, since a retry would
+        need a new document that answers a new nonce; it never calls ``retried``. ``timeout`` is unused, since
+        nothing is fetched, and ``deadline`` bounds the verification and the check."""
+        return self._verify(0, timeout, deadline, retried, lambda: self._verify_document(document, nonce))
 
     async def verify_async(
         self,
@@ -183,17 +187,24 @@ class Enclave:
         retried: Retried | None = None,
     ) -> VerificationReport:
         """``verify`` on the event loop."""
-        return await self._verify_async(VERIFICATION_RETRIES, timeout, deadline, retried)
+        return await self._verify_async(VERIFICATION_RETRIES, timeout, deadline, retried, None)
 
-    async def verify_once_async(
+    async def verify_document_async(
         self,
+        document: bytes,
+        nonce: bytes,
         *,
         timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT,
         deadline: float | None = None,
         retried: Retried | None = None,
     ) -> VerificationReport:
-        """``verify_once`` on the event loop."""
-        return await self._verify_async(CANDIDATE_VERIFICATION_RETRIES, timeout, deadline, retried)
+        """``verify_document`` on the event loop."""
+
+        async def obtain() -> VerificationReport:
+            # Verification is CPU-bound, so it runs off the event loop.
+            return await asyncio.to_thread(self._verify_document, document, nonce)
+
+        return await self._verify_async(0, timeout, deadline, retried, obtain)
 
     def notify(self, report: VerificationReport | None, error: TinfoilError | None) -> None:
         """Reports the outcome of an attempt to verify the enclave to the ``on_verification_attempt`` callback, if
@@ -208,13 +219,25 @@ class Enclave:
             _LOG.exception("on_verification_attempt callback for %s raised", self.host)
 
     def _verify(
-        self, retries: int, timeout: TimeoutTypes, deadline: float | None, retried: Retried | None
+        self,
+        retries: int,
+        timeout: TimeoutTypes,
+        deadline: float | None,
+        retried: Retried | None,
+        obtain: Fetch | None,
     ) -> VerificationReport:
+        """Runs ``obtain``, which is given a document and verifies it, or fetches and verifies one when it is None,
+        admits the result, and retries a failure up to ``retries`` times."""
         first: TinfoilError | None = None
         for attempt in range(retries + 1):
             try:
                 check_deadline(deadline)
-                verified = self._fetch() if self._fetch is not None else self._fetch_verification(timeout, deadline)
+                if self._fetch is not None:
+                    verified = self._fetch()
+                elif obtain is not None:
+                    verified = obtain()
+                else:
+                    verified = self._fetch_verification(timeout, deadline)
                 verified = self._name_host(verified)
                 self._admit(verified)
                 # The verification and the check are not bounded by the fetch's timeouts, so the deadline is
@@ -234,7 +257,12 @@ class Enclave:
         raise AssertionError("unreachable")  # pragma: no cover - the loop returns or raises
 
     async def _verify_async(
-        self, retries: int, timeout: TimeoutTypes, deadline: float | None, retried: Retried | None
+        self,
+        retries: int,
+        timeout: TimeoutTypes,
+        deadline: float | None,
+        retried: Retried | None,
+        obtain: AsyncFetch | None,
     ) -> VerificationReport:
         first: TinfoilError | None = None
         for attempt in range(retries + 1):
@@ -242,6 +270,8 @@ class Enclave:
                 check_deadline(deadline)
                 if self._fetch_async is not None:
                     verified = await self._fetch_async()
+                elif obtain is not None:
+                    verified = await obtain()
                 else:
                     verified = await self._fetch_verification_async(timeout, deadline)
                 verified = self._name_host(verified)

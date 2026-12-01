@@ -4,6 +4,7 @@ keep streams open past expiry, retire replaced bindings and refuse after close."
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 import time
 from collections.abc import Callable, Coroutine
@@ -26,7 +27,7 @@ from tests.client.helpers import (
     response,
     verification,
 )
-from tinfoil import _transport
+from tinfoil import _enclave, _transport
 from tinfoil._enclave import DEADLINE_EXCEEDED, FRESHNESS_EXPIRED
 from tinfoil._errors import AttestationError, ConfigurationError, NetworkError, TinfoilError, network_error
 from tinfoil._keys import KeyRejectedError, PeerLacksKeyError, is_key_rejection
@@ -237,7 +238,7 @@ def test_refresh_coalesces_requests_and_explicit_verify(
         assert requests == 16
 
 
-def test_verify_once_stops_waiting_for_a_shared_refresh_at_its_deadline() -> None:
+def test_verify_document_stops_waiting_for_a_shared_refresh_at_its_deadline() -> None:
     """A caller that joins a refresh another caller owns waits no longer than its own deadline: it leaves with
     the deadline error while the refresh goes on and completes for its owner."""
     started = threading.Event()
@@ -265,7 +266,7 @@ def test_verify_once_stops_waiting_for_a_shared_refresh_at_its_deadline() -> Non
     assert started.wait(5)
     begun = time.monotonic()
     with pytest.raises(NetworkError, match=DEADLINE_EXCEEDED):
-        keyed.verify_once(deadline=begun + 0.1)
+        keyed.verify_document(b"doc", bytes(32), deadline=begun + 0.1)
     assert time.monotonic() - begun < 2.0, "the wait ended at the deadline, not at the refresh's end"
     assert not release.is_set(), "the owner's refresh is still running"
     release.set()
@@ -278,7 +279,7 @@ def test_verify_once_stops_waiting_for_a_shared_refresh_at_its_deadline() -> Non
 
 
 @pytest.mark.asyncio
-async def test_async_verify_once_stops_waiting_for_a_shared_refresh_at_its_deadline() -> None:
+async def test_async_verify_document_stops_waiting_for_a_shared_refresh_at_its_deadline() -> None:
     release = asyncio.Event()
     attempts = 0
 
@@ -296,13 +297,80 @@ async def test_async_verify_once_stops_waiting_for_a_shared_refresh_at_its_deadl
     assert attempts == 1
     begun = time.monotonic()
     with pytest.raises(NetworkError, match=DEADLINE_EXCEEDED):
-        await keyed.verify_once(deadline=begun + 0.1)
+        await keyed.verify_document(b"doc", bytes(32), deadline=begun + 0.1)
     assert time.monotonic() - begun < 2.0
     assert not owner.done(), "the owner's refresh survives the joining caller's deadline"
     release.set()
     assert facts_of(await owner).code_tag == "slow"
     assert attempts == 1
     assert facts_of(await keyed.ensure_verified()).code_tag == "slow"
+
+
+@pytest.mark.parametrize("outcome", ["fails", "passes"])
+def test_verify_document_verifies_its_own_document_after_a_refresh_in_progress(
+    outcome: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``verify_document`` never takes the outcome of another caller's refresh as its own: it waits for the refresh
+    to end, whether it fails or passes, and then verifies the document that it was given."""
+    monkeypatch.setattr(_enclave, "VERIFICATION_RETRY_DELAY", 0.0)
+    started = threading.Event()
+    release = threading.Event()
+    attempts = 0
+
+    def fetch() -> VerifiedFacts:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            started.set()
+            release.wait(5)
+            if outcome == "fails":
+                raise network_error("the other caller's refresh failed")
+            return verification("other")
+        return verification("other" if attempts == 2 and outcome == "fails" else "mine")
+
+    keyed = transport(fetch)
+
+    def own() -> None:
+        with contextlib.suppress(TinfoilError):
+            keyed.reverify()
+
+    owner = threading.Thread(target=own)
+    owner.start()
+    assert started.wait(5)
+    threading.Timer(0.05, release.set).start()
+    assert facts_of(keyed.verify_document(b"doc", bytes(32))).code_tag == "mine"
+    owner.join(5)
+    assert attempts == (3 if outcome == "fails" else 2), "the owner's retry, if any, then the document's own attempt"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["fails", "passes"])
+async def test_async_verify_document_verifies_its_own_document_after_a_refresh_in_progress(
+    outcome: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_enclave, "VERIFICATION_RETRY_DELAY", 0.0)
+    release = asyncio.Event()
+    attempts = 0
+
+    async def fetch_async() -> VerifiedFacts:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            await release.wait()
+            if outcome == "fails":
+                raise network_error("the other caller's refresh failed")
+            return verification("other")
+        return verification("other" if attempts == 2 and outcome == "fails" else "mine")
+
+    enclave = fake_enclave(lambda: verification("unused"))
+    enclave._fetch_async = reporting_async(fetch_async)
+    keyed = AsyncAttestedTransport(enclave, AsyncFakeMode())
+    owner = asyncio.create_task(keyed.reverify())
+    await asyncio.sleep(0.01)
+    asyncio.get_running_loop().call_later(0.05, release.set)
+    assert facts_of(await keyed.verify_document(b"doc", bytes(32))).code_tag == "mine"
+    await asyncio.gather(owner, return_exceptions=True)
+    assert attempts == (3 if outcome == "fails" else 2)
 
 
 def test_requests_use_the_explicit_verification() -> None:
