@@ -4,6 +4,7 @@ discovery with the fallback host, which is left to be verified on first use."""
 
 from __future__ import annotations
 
+import ipaddress
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from urllib.parse import quote
@@ -17,7 +18,6 @@ from tinfoil._fetch import (
     MAX_DOCUMENT_BYTES,
     get_bounded_with_headers,
     get_bounded_with_headers_async,
-    is_authority,
 )
 from tinfoil._sdkinfo import attestation_headers
 from tinfoil._transport import AsyncAttestedTransport, AttestedTransport
@@ -67,14 +67,60 @@ def router_attestation_url(base_url: str, nonce: bytes, exclude: Sequence[str]) 
 
 
 def check_router_host(host: object) -> str:
-    """``host`` if it is a host name with an optional port that forms an HTTPS origin with nothing else: no scheme,
-    user information, path, query or fragment, and no whitespace, control character or percent-encoding. Raises
-    ValueError otherwise."""
+    """``host`` if it is the one spelling that a router host has, and otherwise raises ValueError: a DNS name or IPv4
+    address, of labels of ASCII letters, digits and ``-`` separated by single dots, with no empty label or trailing
+    dot, each label at most 63 characters and the name at most 253; or an IPv6 address in brackets in its canonical
+    RFC 5952 form, compared without regard to case, with no zone. Either may be followed by ``:`` and a port from 1
+    to 65535 in decimal digits with no leading zero. Nothing else is accepted, so that an excluded router cannot come
+    back under another spelling, such as one with percent-encoding."""
     if not isinstance(host, str) or not host:
         raise ValueError(f"router fetch named no router: missing {HOST_HEADER}")
-    if not is_authority(host) or "%" in host or any(c.isspace() or not c.isprintable() for c in host):
-        raise ValueError(f"invalid router host {host!r}: want a host with an optional port")
+    if not _is_router_host(host):
+        raise ValueError(f"invalid router host {host!r}: want a DNS name or IP address with an optional port")
     return host
+
+
+_LABEL_CHARACTERS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
+
+
+def _is_router_host(host: str) -> bool:
+    name, port = host, None
+    if host.startswith("["):
+        end = host.find("]")
+        if end < 0:
+            return False
+        literal, rest = host[1:end], host[end + 1 :]
+        if not _is_canonical_ipv6(literal):
+            return False
+        if not rest:
+            return True
+        return rest.startswith(":") and _is_port(rest[1:])
+    if ":" in host:
+        name, port = host.rsplit(":", 1)
+        if not _is_port(port):
+            return False
+    if len(name) > 253:
+        return False
+    return all(0 < len(label) <= 63 and set(label) <= _LABEL_CHARACTERS for label in name.split("."))
+
+
+def _is_canonical_ipv6(literal: str) -> bool:
+    """Whether ``literal`` is an IPv6 address without a zone in its canonical RFC 5952 text, ignoring case. An
+    IPv4-mapped address is canonical with its IPv4 part in dotted decimal, whatever form ``ipaddress`` prints."""
+    if "%" in literal:
+        return False
+    try:
+        address = ipaddress.IPv6Address(literal)
+    except ValueError:
+        return False
+    mapped = address.ipv4_mapped
+    canonical = f"::ffff:{mapped}" if mapped is not None else address.compressed
+    return literal.lower() == canonical
+
+
+def _is_port(port: str) -> bool:
+    """Whether ``port`` is a port from 1 to 65535 in ASCII decimal digits with no leading zero."""
+    return 0 < len(port) <= 5 and port[0] != "0" and all("0" <= c <= "9" for c in port) and int(port) <= 65535
 
 
 def _url(base_url: str, nonce: bytes, exclude: Sequence[str]) -> str:
@@ -154,9 +200,9 @@ async def _fetch_from_tinfoil_async(
 
 
 def _checked(candidate: tuple[str, bytes], excluded: Sequence[str], deadline: float) -> tuple[str, bytes]:
-    """``candidate`` if it names a valid host that ``excluded`` does not name, compared without regard to case,
-    with a document of at most ``MAX_DOCUMENT_BYTES``, and arrived before ``deadline``. Raises ValueError
-    otherwise: the fetch failed."""
+    """``candidate`` if it names a router host in its one spelling that ``excluded`` does not name, compared
+    without regard to case, with a document of at most ``MAX_DOCUMENT_BYTES``, and arrived before ``deadline``.
+    Raises ValueError otherwise: the fetch failed."""
     host, document = candidate
     check_router_host(host)
     if any(host.casefold() == other.casefold() for other in excluded):
@@ -220,7 +266,8 @@ def discover(
     endpoint, with a fresh nonce and the hosts that discovery has rejected so
     far, and its document is verified against that nonce as the document of
     the host that the fetch named. A rejected candidate is excluded from the
-    next fetch. A fetch that fails, that names no valid host or that names a
+    next fetch. A fetch that fails, that names no router host in its one
+    spelling (``check_router_host``) or that names a
     host that was excluded ends discovery with the fallback, as does
     ``DISCOVERY_TIMEOUT``, which bounds every fetch and verification
     together; a ``MisusedRouterAttestationFetcher`` is raised. An interruption

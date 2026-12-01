@@ -22,6 +22,7 @@ from tinfoil._router import (
     DEFAULT_ROUTER_NAME,
     FALLBACK_HOST,
     HOST_HEADER,
+    check_router_host,
     discover,
     discover_async,
     fetch_router_attestation,
@@ -142,6 +143,82 @@ class TestURL:
     def test_a_short_nonce_is_refused(self) -> None:
         with pytest.raises(ValueError, match="nonce"):
             router_attestation_url("https://app.example", NONCE[:4], [])
+
+
+ROUTER_HOSTS_ACCEPTED = [
+    "router.example",
+    "ROUTER.example",
+    "router.example:8443",
+    "a",
+    "192.0.2.1",
+    "192.0.2.1:443",
+    "[2001:db8::1]",
+    "[2001:DB8::1]:443",
+    "[::1]",
+    "[::ffff:192.0.2.1]",
+]
+ROUTER_HOSTS_REJECTED = [
+    "",
+    "router-%61.example",
+    "a.example%3A443",
+    "a.example,b.example",
+    "a.example, b.example",
+    "a.example.",
+    "a..example",
+    ".a.example",
+    "a_b.example",
+    "router .example",
+    "https://a.example",
+    "a.example/path",
+    "user@a.example",
+    "a.example?q",
+    "a.example#f",
+    "[fe80::1%25en0]",
+    "[fe80::1%en0]",
+    "[2001:0db8::1]",
+    "[2001:db8:0:0:0:0:0:1]",
+    "[::ffff:c000:201]",
+    "[192.0.2.1]",
+    "[::1",
+    "[::1]x",
+    "[::1]:0",
+    "a.example:",
+    "a.example:0",
+    "a.example:0443",
+    "a.example:65536",
+    "a.example:+443",
+    "a.example:\u0664\u0664\u0663",
+    "a:b:c",
+    "r\u00f6uter.example",
+    "a" * 64 + ".example",
+    ".".join(["a" * 60] * 5),
+]
+
+
+class TestRouterHost:
+    """A router has one spelling, so that an excluded router cannot come back under an alias."""
+
+    @pytest.mark.parametrize("host", ROUTER_HOSTS_ACCEPTED)
+    def test_accepts_the_one_spelling(self, host: str) -> None:
+        assert check_router_host(host) == host
+
+    @pytest.mark.parametrize("host", ROUTER_HOSTS_REJECTED)
+    def test_rejects_every_other_spelling(self, host: str) -> None:
+        with pytest.raises(ValueError, match="router"):
+            check_router_host(host)
+
+    def test_the_limits_are_inclusive(self) -> None:
+        check_router_host("a" * 63 + ".example")
+        check_router_host(".".join(["a" * 63] * 3 + ["a" * 61]))  # 253 characters
+        check_router_host("a.example:65535")
+        check_router_host("a.example:1")
+
+    def test_an_alias_of_an_excluded_router_is_a_failed_fetch(self, atc: Recorder) -> None:
+        hosts = iter(["router-a.example", "router-%61.example"])
+        fetcher = Fetcher(lambda call, nonce: (next(hosts), built(nonce)))
+        keyed = discover(None, None, tls, fetch_router=fetcher)
+        assert keyed.enclave.host == FALLBACK_HOST
+        assert fetcher.excludes == [[], ["router-a.example"]]
 
 
 class TestFetch:

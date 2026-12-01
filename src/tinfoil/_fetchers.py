@@ -52,13 +52,17 @@ router's attestation document, in place of the fetch from ``https://atc.tinfoil.
 Discovery calls it with a fresh challenge nonce for each candidate, and
 with a list of the hosts that it has rejected so far, in the order that it
 rejected them; it returns ``(host, document)``: the host of a router that
-the list does not name, with an optional port, and the bytes of that
-router's document for the nonce. Discovery verifies the document against
+the list does not name, and the bytes of that router's document for the
+nonce. A router host has one spelling: a DNS name or IPv4 address of ASCII
+letters, digits and ``-`` in dot-separated labels, or an IPv6 address in
+brackets in its canonical RFC 5952 form, with an optional port from 1 to
+65535 without leading zeros; percent-encoding, commas and trailing dots are
+refused, so that an excluded router cannot come back under another name. Discovery verifies the document against
 the nonce as the document of ``host``, so the fetcher only proposes a
 candidate: it can make verification fail, but it cannot make a router pass
 that would not pass otherwise. A router that fails verification is
 excluded from the next call. An exception, a value that is not a
-``(str, bytes)`` pair, a host that is not valid, a host that was excluded,
+``(str, bytes)`` pair, a host that is not in that form, a host that was excluded,
 compared without regard to case, or a document over 32 MiB ends discovery
 with the fallback, ``inference.tinfoil.sh``, and is not reported. The
 fallback, and the chosen router whenever the client verifies it again, are
@@ -139,9 +143,10 @@ class RouterAttestationRelay:
     left out when there are none. It sends the SDK identity headers that a
     direct fetch sends, and nothing that identifies the caller, such as the
     API key. It takes the response body as the document and the
-    ``Tinfoil-Router-Host`` response header as the router's host, and applies
-    the bounds of a direct fetch: 30 seconds, 32 MiB, and no redirect to a URL
-    that is not HTTPS. ``url`` follows the rules of ``AttestationRelay.url``.
+    ``Tinfoil-Router-Host`` response header, which must appear once and spell
+    the host as ``RouterAttestationFetcher`` describes, as the router's host,
+    and applies the bounds of a direct fetch: 30 seconds, 32 MiB, and no
+    redirect to a URL that is not HTTPS. ``url`` follows the rules of ``AttestationRelay.url``.
     The relay is not trusted to make a router pass verification; see
     ``RouterAttestationFetcher`` for what it is trusted with.
     """
