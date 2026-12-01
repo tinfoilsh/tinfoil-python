@@ -2,6 +2,19 @@
 
 The client verifies enclaves with version 3 of Tinfoil's attestation format, through a verifier that is its own package, `tinfoil.verifier`. The low-level clients are `httpx` clients for one route each, and `OpenAIClient` is an `openai` client subclass built on top of one of them, so every HTTP resource of the `openai` package is available and the OpenAI client is the client itself; the websocket entry points are refused, as the table below says. The OpenAI clients need the optional `openai` extra: install `tinfoil[openai]`.
 
+## From 0.16.0rc4
+
+The router clients no longer fetch a list of routers from `https://atc.tinfoil.sh/routers` and then the document of each router that they try. They make one request per candidate, `GET https://atc.tinfoil.sh/router-attestation?nonce={hex}`, and the endpoint picks a router and returns that router's document for the client's nonce, with the router's host in the `Tinfoil-Router-Host` header. A router that fails verification is excluded from the next request, as `&exclude={hosts}`, and a request that fails ends discovery with the fallback, `inference.tinfoil.sh`.
+
+| 0.16.0rc4 | Now |
+| --- | --- |
+| `fetch_router_list=RouterListRelay(url)`, which fetched `{url}/routers` | `fetch_router_attestation=RouterAttestationRelay(url)`, which fetches `{url}/router-attestation?nonce={hex}[&exclude={hosts}]`. The relay forwards it to `https://atc.tinfoil.sh/router-attestation` with the same query and returns the status, the body and the `Tinfoil-Router-Host` header unchanged |
+| A `RouterListFetcher`, or an `AsyncRouterListFetcher` on the asynchronous clients, returning the hosts to try | A `RouterAttestationFetcher`, or an `AsyncRouterAttestationFetcher`, called as `(nonce, exclude)` and returning `(host, document)`: a router that `exclude` doesn't name and its document for `nonce` |
+| `fetch_attestation` fetching the document of each router that discovery tried | `fetch_attestation` fetching the documents of the fallback and of every later verification of the chosen router; a candidate's document comes with the candidate |
+| Routers tried in a shuffled order | The endpoint picks the router |
+
+A router host, from the header or from a fetcher, must now have one spelling: a DNS name or dotted-decimal IPv4 address, or an IPv6 address in brackets in its canonical form, with no zone and not IPv4-mapped, with a port only when it isn't 443. Any other host is a failed fetch, which ends discovery with the fallback.
+
 ## From 0.16.0rc3 and earlier pre-releases
 
 The pre-releases configured clients with options that were checked against each other at run time. Settings that only make sense together are now one value: the trust argument, the `Transport` option and the verifier's config trust and `Policy` are each a frozen dataclass of one variant, so a combination that would be invalid can no longer be written.
