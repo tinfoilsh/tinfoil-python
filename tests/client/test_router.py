@@ -233,6 +233,18 @@ class TestRouterHost:
         check_router_host("a.example:65535")
         check_router_host("a.example:1")
 
+    def test_quotes_only_the_start_of_a_long_host(self) -> None:
+        with pytest.raises(ValueError, match="invalid router host") as raised:
+            check_router_host("a" * 256 + "_" * (1 << 20))
+        message = str(raised.value)
+        assert len(message.encode()) < 1024
+        assert "'" + "a" * 256 + "…'" in message
+
+    def test_quotes_a_short_host_whole(self) -> None:
+        with pytest.raises(ValueError, match="invalid router host") as raised:
+            check_router_host("a" * 255 + "_")
+        assert "'" + "a" * 255 + "_'" in str(raised.value)
+
     def test_an_alias_of_an_excluded_router_is_a_failed_fetch(self, atc: Recorder) -> None:
         hosts = iter(["router-a.example", "router-%61.example"])
         fetcher = Fetcher(lambda call, nonce: (next(hosts), built(nonce)))

@@ -78,8 +78,15 @@ def check_router_host(host: object) -> str:
     if not isinstance(host, str) or not host:
         raise ValueError(f"router fetch named no router: missing {HOST_HEADER}")
     if not _is_router_host(host):
-        raise ValueError(f"invalid router host {host!r}: want a DNS name or IP address with an optional port")
+        # The value comes from the router source and can be as long as a response header, so the message quotes
+        # only its start.
+        quoted = host if len(host) <= _QUOTED_HOST_CHARACTERS else host[:_QUOTED_HOST_CHARACTERS] + "…"
+        raise ValueError(f"invalid router host {quoted!r}: want a DNS name or IP address with an optional port")
     return host
+
+
+_QUOTED_HOST_CHARACTERS = 256
+"""How much of an invalid router host its error message quotes."""
 
 
 _LABEL_CHARACTERS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
