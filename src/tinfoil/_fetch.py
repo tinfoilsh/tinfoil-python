@@ -115,7 +115,7 @@ def fetch_document(
     ``timeout`` bounds each connect, read and write; the fetch as a whole
     stops after ``FETCH_TIMEOUT`` seconds or at ``deadline`` (a
     ``time.monotonic`` instant), whichever comes first, and refuses a body
-    over ``MAX_DOCUMENT_BYTES``. Redirects are followed up to
+    over ``MAX_DOCUMENT_BYTES`` or sent compressed. Redirects are followed up to
     ``MAX_REDIRECTS`` times, only to HTTPS URLs and never to a URL that
     carries user information. A URL that cannot be built is a
     ConfigurationError; everything else that fails is a NetworkError.
@@ -157,8 +157,10 @@ def get_bounded(
     """The body of a GET of ``url`` over a fresh connection pool, bounded in time (``overall`` seconds and
     ``deadline``) and size (``max_bytes``), following at most ``MAX_REDIRECTS`` redirects and only to HTTPS URLs
     without user information. Each request's own timeouts are recomputed from the time left when it is sent, so
-    a redirect chain cannot carry the first request's budget past the deadline. A status outside ``ok`` is a
-    NetworkError, as is everything else that fails."""
+    a redirect chain cannot carry the first request's budget past the deadline. The request asks for the body
+    without a content coding, and a response that still arrives with one is refused unread: httpx would decode it
+    before the size check, so a small compressed body could expand far past ``max_bytes`` in memory. A status
+    outside ``ok`` is a NetworkError, as is everything else that fails."""
     body, _ = get_bounded_with_headers(
         url, timeout=timeout, deadline=deadline, overall=overall, max_bytes=max_bytes, headers=headers, ok=ok
     )
@@ -195,7 +197,9 @@ def get_bounded_with_headers(
     """``get_bounded``, which also returns the headers of the response that the body came from."""
     bound = _Deadline(overall, deadline)
     try:
-        with httpx.Client(transport=_TRANSPORT, timeout=timeout, follow_redirects=False, headers=headers) as client:
+        with httpx.Client(
+            transport=_TRANSPORT, timeout=timeout, follow_redirects=False, headers=_uncompressed(headers)
+        ) as client:
             request = client.build_request("GET", url)
             redirects = 0
             while True:
@@ -208,6 +212,7 @@ def get_bounded_with_headers(
                         request = _redirect(response, redirects)
                         continue
                     _check_status(response, url, ok)
+                    _check_encoding(response, url)
                     return _read(response.iter_bytes(), bound, url, overall, max_bytes), response.headers
                 finally:
                     response.close()
@@ -231,7 +236,7 @@ async def get_bounded_with_headers_async(
     bound = _Deadline(overall, deadline)
     try:
         async with httpx.AsyncClient(
-            transport=_ASYNC_TRANSPORT, timeout=timeout, follow_redirects=False, headers=headers
+            transport=_ASYNC_TRANSPORT, timeout=timeout, follow_redirects=False, headers=_uncompressed(headers)
         ) as client:
             request = client.build_request("GET", url)
             redirects = 0
@@ -245,6 +250,7 @@ async def get_bounded_with_headers_async(
                         request = _redirect(response, redirects)
                         continue
                     _check_status(response, url, ok)
+                    _check_encoding(response, url)
                     return await _aread(response.aiter_bytes(), bound, url, overall, max_bytes), response.headers
                 finally:
                     await response.aclose()
@@ -310,6 +316,21 @@ def _redirect(response: httpx.Response, redirects: int) -> httpx.Request:
     if redirects > MAX_REDIRECTS:
         raise network_error(f"stopped after {MAX_REDIRECTS} redirects")
     return request
+
+
+def _uncompressed(headers: Mapping[str, str] | None) -> httpx.Headers:
+    """``headers`` with ``Accept-Encoding: identity`` in place of whatever they or httpx's defaults would ask for,
+    so that a server has no reason to send a body that httpx decodes before the size check sees it."""
+    result = httpx.Headers(headers)
+    result["Accept-Encoding"] = "identity"
+    return result
+
+
+def _check_encoding(response: httpx.Response, url: str) -> None:
+    """Refuses a response whose body carries a content coding other than identity, before any of it is read."""
+    codings = [c.strip().lower() for c in response.headers.get_list("Content-Encoding", split_commas=True)]
+    if any(coding not in ("", "identity") for coding in codings):
+        raise network_error(f"HTTP GET {url}: refusing a body sent with a content coding other than identity")
 
 
 def _check_status(response: httpx.Response, url: str, ok: tuple[int, int]) -> None:

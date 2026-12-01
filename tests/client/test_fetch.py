@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import time
 from collections.abc import AsyncIterator, Awaitable, Iterator
 
@@ -17,6 +18,7 @@ from tinfoil._fetch import (
     document_url,
     fetch_document,
     fetch_document_async,
+    get_bounded,
     is_authority,
 )
 from tinfoil._sdkinfo import SDK_NAME, sdk_version
@@ -230,6 +232,46 @@ async def test_fetch_rejects_an_oversized_chunk_before_keeping_it(
         with pytest.raises(NetworkError, match=f"exceeds {limit} bytes"):
             await _awaited(fetch("enclave.example", "", NONCE))
         assert body.yielded == 1, fetch.__name__
+
+
+@pytest.mark.asyncio
+async def test_fetch_refuses_a_compressed_body_unread(mocked: Recorder) -> None:
+    """A gzip body that is small on the wire but decodes past the limit is refused before any of it is taken, so
+    nothing is decoded; the request asked for no content coding, on the redirect as well."""
+    bomb = gzip.compress(bytes(MAX_DOCUMENT_BYTES + 1))
+    assert len(bomb) < MAX_DOCUMENT_BYTES // 100
+    for fetch in (fetch_document, fetch_document_async):
+        body = Chunks([bomb[i : i + 4096] for i in range(0, len(bomb), 4096)])
+
+        def handler(request: httpx.Request, body: Chunks = body) -> httpx.Response:
+            if request.url.path != "/redirect":
+                return response(302, headers={"Location": "/redirect"})
+            return httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=body)
+
+        mocked.handler = handler
+        with pytest.raises(NetworkError, match="content coding other than identity"):
+            await _awaited(fetch("enclave.example", "", NONCE))
+        assert body.yielded == 0, fetch.__name__
+        assert [r.headers["Accept-Encoding"] for r in mocked.requests[-2:]] == ["identity", "identity"]
+
+
+@pytest.mark.parametrize("encoding", [None, "identity", "Identity"])
+def test_fetch_accepts_an_uncompressed_body(mocked: Recorder, encoding: str | None) -> None:
+    headers = {"Content-Encoding": encoding} if encoding else None
+    mocked.handler = lambda _: response(200, b"attestation document", headers=headers)
+    assert fetch_document("enclave.example", "", NONCE) == b"attestation document"
+
+
+def test_bounded_fetch_asks_for_identity_over_the_callers_encoding(mocked: Recorder) -> None:
+    get_bounded(
+        "https://catalog.example/",
+        timeout=DEFAULT_HTTP_TIMEOUT,
+        deadline=None,
+        overall=30.0,
+        max_bytes=1024,
+        headers={"accept-encoding": "gzip, br"},
+    )
+    assert mocked.requests[-1].headers.get_list("Accept-Encoding") == ["identity"]
 
 
 async def _awaited(result: bytes | Awaitable[bytes]) -> bytes:
