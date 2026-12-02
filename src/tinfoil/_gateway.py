@@ -156,7 +156,7 @@ class ReplicaVerification:
     reference: str
     """The repository or project reference that the replica was verified against."""
     pinned_model: str
-    """The pinned model that the verification serves."""
+    """The model that the verification serves: a pinned model, or one served from its catalog project."""
     current: VerificationReport | None
     """The report of the replica's verification that requests are bound to now: set while that verification is
     fresh and has not been discarded or rejected, and None otherwise, as ``EnclaveHTTPClient.current_verification``
