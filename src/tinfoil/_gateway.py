@@ -85,6 +85,8 @@ CATALOG_REFRESH_INTERVAL = 10.0
 refreshes as often."""
 MAX_CATALOG_BYTES = 2 << 20
 TRUSTED_REPO_OWNER = "tinfoilsh/"
+TRUSTED_PROJECT_NAMESPACE = "tinfoil-inference/"
+"""The config registry namespace of Tinfoil's model enclaves, which the client trusts without a pin."""
 
 MODEL_HEADER = "X-Tinfoil-Model"
 CACHE_PREFIX_HEADER = "X-Tinfoil-Cache-Prefix"
@@ -100,23 +102,35 @@ CACHE_ROUTE_DOMAIN_TAG = b"tinfoil/client-cache-route/v2"
 
 @dataclass(frozen=True, slots=True)
 class CatalogEntry:
-    """A model's untrusted repository and replica hosts as the gateway lists them."""
+    """A model's untrusted repository, project and replica hosts as the gateway lists them."""
 
-    repo: str
+    repo: str = ""
     hosts: tuple[str, ...] = ()
+    project: str = ""
 
     def trusted(self) -> bool:
-        """Whether the entry can be used: a bare ``tinfoilsh/`` repository, without a tag or digest, and at least
-        one host."""
-        try:
-            reference = parse_reference(self.repo)
-        except ValueError:
-            return False
-        return reference.repo == self.repo and self.repo.startswith(TRUSTED_REPO_OWNER) and len(self.hosts) > 0
+        """Whether the entry can be used: a bare ``tinfoilsh/`` repository or ``tinfoil-inference/`` project,
+        without a tag or digest, and at least one host."""
+        return self.trusted_repo() or self.trusted_project()
+
+    def trusted_repo(self) -> bool:
+        return _bare_under(self.repo, TRUSTED_REPO_OWNER) and len(self.hosts) > 0
+
+    def trusted_project(self) -> bool:
+        return _bare_under(self.project, TRUSTED_PROJECT_NAMESPACE) and len(self.hosts) > 0
+
+
+def _bare_under(ref: str, owner: str) -> bool:
+    """Whether ``ref`` is a name of ``owner``, without a tag or digest."""
+    try:
+        reference = parse_reference(ref)
+    except ValueError:
+        return False
+    return reference.repo == ref and ref.startswith(owner)
 
 
 Catalog = Mapping[str, CatalogEntry]
-"""Model names to their untrusted repository and replica entries."""
+"""Model names to their untrusted repository, project and replica entries."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,9 +154,9 @@ class ReplicaVerification:
     models: tuple[str, ...]
     """The models requested through the replica: request labels, not attested identities."""
     reference: str
-    """The repository reference that the replica was verified against."""
+    """The repository or project reference that the replica was verified against."""
     pinned_model: str
-    """The pinned model that the verification serves."""
+    """The model that the verification serves: a pinned model, or one served from its catalog project."""
     current: VerificationReport | None
     """The report of the replica's verification that requests are bound to now: set while that verification is
     fresh and has not been discarded or rejected, and None otherwise, as ``EnclaveHTTPClient.current_verification``
@@ -164,8 +178,8 @@ def catalog_url(gateway_url: str) -> str:
 
 def fetch_catalog(host: str, *, timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT) -> Catalog:
     """The catalog of the gateway at the root of ``host``, from ``https://{host}/catalog``, keeping only models with
-    replicas of a bare ``tinfoilsh/`` repository, without a tag or digest. Raises NetworkError when it cannot be
-    fetched or decoded."""
+    replicas of a bare ``tinfoilsh/`` repository or ``tinfoil-inference/`` project, without a tag or digest. Raises
+    NetworkError when it cannot be fetched or decoded."""
     return fetch_catalog_at(f"https://{host}/", timeout=timeout)
 
 
@@ -202,8 +216,8 @@ async def fetch_catalog_at_async(gateway_url: str, *, timeout: TimeoutTypes = DE
 
 
 def parse_catalog(body: bytes) -> Catalog:
-    """The usable entries of the JSON catalog ``body``: an object of model names to ``{"repo", "hosts"}`` objects.
-    A body of another shape is a NetworkError; an entry that is not trusted is dropped."""
+    """The usable entries of the JSON catalog ``body``: an object of model names to ``{"repo", "project", "hosts"}``
+    objects. A body of another shape is a NetworkError; an entry that is not trusted is dropped."""
     try:
         raw = json.loads(body)
     except (ValueError, RecursionError) as err:
@@ -216,10 +230,16 @@ def parse_catalog(body: bytes) -> Catalog:
         if not isinstance(value, dict):
             raise network_error(f"decoding gateway catalog: entry {model!r} is not an object")
         repo = value.get("repo", "")
+        project = value.get("project", "")
         hosts = value.get("hosts") or []
-        if not isinstance(repo, str) or not isinstance(hosts, list) or not all(isinstance(h, str) for h in hosts):
+        if (
+            not isinstance(repo, str)
+            or not isinstance(project, str)
+            or not isinstance(hosts, list)
+            or not all(isinstance(h, str) for h in hosts)
+        ):
             raise network_error(f"decoding gateway catalog: entry {model!r} has fields of the wrong type")
-        entry = CatalogEntry(repo=repo, hosts=tuple(hosts))
+        entry = CatalogEntry(repo=repo, hosts=tuple(hosts), project=project)
         if entry.trusted():
             catalog[model] = entry
     return catalog
@@ -234,6 +254,13 @@ class _Replica:
     ref: str
     model: str
 
+    def pin(self) -> Pin:
+        """What a replica is verified against."""
+        if self.ref.startswith(TRUSTED_PROJECT_NAMESPACE):
+            return Pin(project=self.ref)
+        # Tinfoil owns model names in both namespaces.
+        return Pin(repo=self.ref, project=self.ref)
+
 
 @dataclass(frozen=True, slots=True)
 class _PinnedModel:
@@ -244,16 +271,16 @@ class _PinnedModel:
 
 
 class _Policy:
-    """The gateway's verification policy: the pins, which name the only models that it serves. It builds a verifier
-    from the gateway's policy, which applies to the pins that set none, and from each pin's, which copies them."""
+    """The gateway's verification policy: the pins, and the catalog's trusted projects for the models without one.
+    It builds a verifier from the gateway's policy, which applies to the models without a pin and to the pins that
+    set none, and from each pin's, which copies them."""
 
     def __init__(self, model_pins: Mapping[str, ModelPin] | None, policy: Policy | None):
-        if not model_pins:
-            raise ConfigurationError("a gateway client requires at least one model pin")
         # The gateway's policy is validated even when every pin sets its own.
         verifier = new_verifier(None, policy)
+        self.verifier = verifier
         self.pins: dict[str, _PinnedModel] = {}
-        for model, pin in model_pins.items():
+        for model, pin in (model_pins or {}).items():
             if not isinstance(pin, ModelPin):
                 raise ConfigurationError(f'model pin "{model}" must be a ModelPin value, not {type(pin).__name__}')
             if not model.strip() or not pin.repo.startswith(TRUSTED_REPO_OWNER):
@@ -269,12 +296,17 @@ class _Policy:
 
     def resolve(self, model: str, catalog: Catalog) -> tuple[tuple[str, ...], _Replica]:
         """The hosts that serve ``model`` and the replica key that its requests are verified under. A model that has
-        no pin is refused before its catalog entry is read."""
+        no pin is served only from the trusted project of its catalog entry."""
         pin = self.pins.get(model)
-        if pin is None:
-            raise ConfigurationError(f'model "{model}" is not pinned')
         entry = catalog.get(model)
-        if entry is None or not entry.trusted():
+        if pin is None:
+            if entry is None or not entry.trusted_project():
+                raise ConfigurationError(
+                    f'model "{model}" is not pinned and has no valid bare {TRUSTED_PROJECT_NAMESPACE} project '
+                    "with replicas in the gateway catalog"
+                )
+            return entry.hosts, _Replica(host="", ref=entry.project, model=model)
+        if entry is None or not entry.trusted_repo():
             raise ConfigurationError(
                 f'model "{model}" has no valid bare {TRUSTED_REPO_OWNER} repository with replicas '
                 "in the gateway catalog"
@@ -285,8 +317,10 @@ class _Policy:
         return entry.hosts, _Replica(host="", ref=pin.repo, model=model)
 
     def verifier_for(self, replica: _Replica) -> Verifier:
-        """The verifier that a replica of ``replica`` is verified under: that of its pin."""
-        return self.pins[replica.model].verifier
+        """The verifier that a replica of ``replica`` is verified under: that of its pin, or the gateway's without
+        one."""
+        pin = self.pins.get(replica.model)
+        return self.verifier if pin is None else pin.verifier
 
 
 def rank(hosts: tuple[str, ...] | list[str], prefix: str, first: str) -> list[str]:
@@ -605,10 +639,9 @@ class _Shared(Generic[_T]):
             url = relay_document_url(base_url, host, nonce)
             return await fetch_document_at_async(url, timeout=timeout, deadline=deadline)
 
-        # Tinfoil owns model names in both namespaces.
         return Enclave(
             replica.host,
-            Pin(repo=replica.ref, project=replica.ref),
+            replica.pin(),
             verifier=self.policy.verifier_for(replica),
             verification_check=self.check,
             on_verification_attempt=self.on_verification_attempt,

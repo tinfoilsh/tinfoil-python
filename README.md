@@ -177,16 +177,14 @@ The attestation relay serves `GET {url}/.well-known/tinfoil-attestation?nonce=..
 
 ## The gateway
 
-Tinfoil's gateway serves many models behind one URL; a gateway client seals each request to a verified replica of the model that the request names. `model_pins` pins a model to the repository that its replicas must run. A gateway client serves only the models that it has pins for, so it requires at least one pin, and a request for any other model fails with a `ConfigurationError` without contacting a replica. `policy` applies to the pins that set none; a pin's own `policy` replaces it. The gateway clients are experimental and may change in a later release.
+Tinfoil's gateway serves many models behind one URL; a gateway client seals each request to a verified replica of the model that the request names. `model_pins` pins a model to the repository that its replicas must run. A gateway client serves the models that its `model_pins` name, and a model without a pin only from the `tinfoil-inference` config registry project that the gateway's catalog names for it; a request for any other model fails with a `ConfigurationError` without contacting a replica. `policy` applies to the models without a pin and to the pins that set none; a pin's own `policy` replaces it. The gateway clients are experimental and may change in a later release.
 
 ```python
 import os
 
-from tinfoil import GatewayHTTPClient, ModelPin, OpenAIClient
+from tinfoil import GatewayHTTPClient, OpenAIClient
 
-http_client = GatewayHTTPClient(
-    model_pins={"glm-5-3": ModelPin("tinfoilsh/confidential-glm5-3-nvfp4")},
-)
+http_client = GatewayHTTPClient()
 client = OpenAIClient(http_client, api_key=os.environ["TINFOIL_API_KEY"])
 ```
 

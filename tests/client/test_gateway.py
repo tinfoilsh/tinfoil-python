@@ -51,7 +51,7 @@ from tinfoil._gateway import (
 from tinfoil._keys import PeerLacksKeyError, key_rejection
 from tinfoil._transport import CLIENT_CLOSED
 from tinfoil._types import TimeoutTypes, VerificationAttempt
-from tinfoil.verifier import EndorsedArtifacts, Policy, VerificationReport
+from tinfoil.verifier import EndorsedArtifacts, Pin, Policy, VerificationReport
 
 MODEL = "test-model"
 PINS = {MODEL: ModelPin("tinfoilsh/test")}
@@ -146,13 +146,21 @@ class TestCatalog:
                     "other": {"repo": "acme/ok", "hosts": ["a.example"]},
                     "empty": {"repo": "tinfoilsh/empty", "hosts": []},
                     "bare": {"repo": "tinfoilsh/bare"},
+                    "project": {"project": "tinfoil-inference/ok", "hosts": ["a.example"]},
+                    "revision": {"project": "tinfoil-inference/ok@v1", "hosts": ["a.example"]},
+                    "other project": {"project": "acme/ok", "hosts": ["a.example"]},
+                    "empty project": {"project": "tinfoil-inference/empty", "hosts": []},
                 }
             ).encode()
         )
-        assert parsed == {"ok": CatalogEntry("tinfoilsh/ok", ("a.example",))}
+        assert parsed == {
+            "ok": CatalogEntry("tinfoilsh/ok", ("a.example",)),
+            "project": CatalogEntry(project="tinfoil-inference/ok", hosts=("a.example",)),
+        }
 
     @pytest.mark.parametrize(
-        "body", [b"[]", b"not json", b'{"m": "x"}', b'{"m": {"repo": 1}}', b'{"m": {"hosts": "a"}}']
+        "body",
+        [b"[]", b"not json", b'{"m": "x"}', b'{"m": {"repo": 1}}', b'{"m": {"project": 1}}', b'{"m": {"hosts": "a"}}'],
     )
     def test_parse_rejects_other_shapes(self, body: bytes) -> None:
         with pytest.raises(NetworkError, match="decoding gateway catalog"):
@@ -186,10 +194,6 @@ class TestCatalog:
 class TestPolicy:
     def test_rejects_invalid_options(self) -> None:
         invalid = Policy(artifacts=EndorsedArtifacts(freshness_keys=[]))
-        no_pins_cases: tuple[dict[str, ModelPin] | None, ...] = (None, {})
-        for no_pins in no_pins_cases:
-            with pytest.raises(ConfigurationError, match="at least one model pin"):
-                _Policy(no_pins, None)
         with pytest.raises(ConfigurationError, match="freshness signing keys must not be empty"):
             _Policy({"m": ModelPin("tinfoilsh/m", Policy())}, invalid)
         with pytest.raises(ConfigurationError, match="freshness signing keys must not be empty"):
@@ -244,6 +248,30 @@ class TestPolicy:
             AttestationError, match='expected repository "tinfoilsh/pinned", gateway offered "tinfoilsh/other"'
         ):
             policy.resolve("mismatch", entries)
+
+    def test_an_unpinned_model_is_verified_against_its_catalog_project(self) -> None:
+        policy = _Policy({"pinned": ModelPin("tinfoilsh/pinned")}, None)
+        hosts = ("a.example",)
+        entries: Catalog = {
+            "project": CatalogEntry("tinfoilsh/project", hosts, "tinfoil-inference/project"),
+            "pinned": CatalogEntry("tinfoilsh/pinned", hosts, "tinfoil-inference/pinned"),
+            "repository": CatalogEntry("tinfoilsh/repository", hosts),
+            "elsewhere": CatalogEntry(project="tinfoilsh/elsewhere", hosts=hosts),
+            "revision": CatalogEntry(project="tinfoil-inference/revision@v1", hosts=hosts),
+        }
+        got, replica = policy.resolve("project", entries)
+        assert got == hosts
+        assert replica.pin() == Pin(project="tinfoil-inference/project")
+        assert policy.verifier_for(replica) is policy.verifier
+        _, replica = policy.resolve("pinned", entries)
+        assert replica.pin() == Pin(repo="tinfoilsh/pinned", project="tinfoilsh/pinned"), "a pin takes precedence"
+        for model in ("repository", "elsewhere", "revision", "missing"):
+            with pytest.raises(ConfigurationError, match=f'model "{model}" is not pinned and has no valid bare'):
+                policy.resolve(model, entries)
+        no_pins_cases: tuple[dict[str, ModelPin] | None, ...] = (None, {})
+        for no_pins in no_pins_cases:
+            _, replica = _Policy(no_pins, None).resolve("project", entries)
+            assert replica == _Replica("", "tinfoil-inference/project", "project")
 
     def test_pins_are_copied(self) -> None:
         pins = {"m": ModelPin("tinfoilsh/m")}
@@ -1175,6 +1203,7 @@ def test_models_and_current_without_network(monkeypatch: pytest.MonkeyPatch) -> 
     entries: Catalog = {
         "pinned": CatalogEntry("tinfoilsh/pinned", ("a.example",)),
         "unpinned": CatalogEntry("tinfoilsh/unpinned", ("b.example",)),
+        "project": CatalogEntry(project="tinfoil-inference/project", hosts=("c.example",)),
     }
     seal = GatewayTransport(
         base_url="https://gateway.example/",
@@ -1182,7 +1211,7 @@ def test_models_and_current_without_network(monkeypatch: pytest.MonkeyPatch) -> 
         model_pins={"pinned": ModelPin("tinfoilsh/pinned@v1")},
         user_cache_secret="test-secret",
     )
-    assert seal.models() == ["pinned"]
+    assert seal.models() == ["pinned", "project"]
     assert seal.replicas() == []
     with pytest.raises(ConfigurationError, match="is not pinned"):
         seal.ensure_verified("unpinned")

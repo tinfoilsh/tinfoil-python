@@ -556,13 +556,14 @@ class GatewayHTTPClient:
     replica of the model that it names, as with the ``EHBP`` transport: the gateway sees the method, URL and
     headers, and WebSocket upgrades are refused.
 
-    ``model_pins`` pins models to repositories. The client serves only the
-    models that it has pins for, so at least one pin is required, and a
+    ``model_pins`` pins models to repositories. A model without a pin is
+    served only from the ``tinfoil-inference`` config registry project that
+    the catalog names for it, which its replicas are verified against; a
     request for any other model fails with ``ConfigurationError`` without
     contacting a replica. ``policy``, a ``tinfoil.verifier.Policy``, is the
-    verification policy for pins that set none, and is checked even when
-    every pin sets its own; a pin's own policy replaces it entirely for that
-    model. ``verification_check`` is called with each
+    verification policy for models without a pin and for pins that set none,
+    and is checked even when every pin sets its own; a pin's own policy
+    replaces it entirely for that model. ``verification_check`` is called with each
     replica's verified facts; a replica that it rejects is skipped for the
     next replica of the model. ``on_verification_attempt`` is called with the
     replica's host and the outcome of every attempt to verify a replica, and
