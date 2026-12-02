@@ -195,9 +195,9 @@ def test_gateway() -> None:
     host = urlsplit(DEFAULT_GATEWAY_URL).netloc
     catalog = fetch_catalog(host)
     assert catalog, "the gateway publishes a catalog with usable entries"
-    # A gateway client serves only pinned models, so pin each model to the repository that the catalog names,
-    # and serve that same snapshot so that a catalog update between two fetches cannot leave no model pinned.
-    pins = {model: ModelPin(entry.repo) for model, entry in catalog.items()}
+    # Pin each model that the catalog names no project for to the repository that it names, and serve that same
+    # snapshot so that a catalog update between two fetches cannot leave such a model unpinned.
+    pins = {model: ModelPin(entry.repo) for model, entry in catalog.items() if not entry.trusted_project()}
     with GatewayHTTPClient(model_pins=pins, catalog=lambda: catalog, user_cache_secret=CACHE_SECRET) as gateway:
         models = gateway.models()
         assert models == sorted(catalog)

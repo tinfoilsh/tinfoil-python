@@ -495,8 +495,6 @@ class TestGatewayClient:
             {"url": "https://gateway.example/v1/?x=1"},
             {"url": "https://gateway.example/v1/#f"},
             {"url": "/v1/"},
-            {"model_pins": None},
-            {"model_pins": {}},
             {"model_pins": {"m": ModelPin("acme/m")}},
             {"model_pins": {"m": ModelPin("tinfoilsh/m@")}},
             {"policy": bad_policy()},
@@ -511,12 +509,6 @@ class TestGatewayClient:
             GatewayHTTPClient(**{"catalog": dict, "model_pins": PINS, **options})  # type: ignore[arg-type]
         assert network.requests == []
         assert "hunter2" not in str(err.value), "a refused gateway URL is never echoed"
-
-    @pytest.mark.parametrize("model_pins", [None, {}])
-    def test_requires_a_model_pin(self, network: Network, model_pins: dict[str, ModelPin] | None) -> None:
-        with pytest.raises(ConfigurationError, match="at least one model pin"):
-            GatewayHTTPClient(url="https://gateway.example/", model_pins=model_pins)
-        assert network.requests == [], "a client without pins is refused before the catalog is fetched"
 
     def test_refused_gateway_url_is_not_echoed(self, network: Network) -> None:
         with pytest.raises(ConfigurationError) as err:
@@ -594,6 +586,7 @@ class TestGatewayClient:
         entries: Catalog = {
             "pinned": CatalogEntry("tinfoilsh/pinned", ("a.example",)),
             "unpinned": CatalogEntry("tinfoilsh/unpinned", ("b.example",)),
+            "project": CatalogEntry(project="tinfoil-inference/project", hosts=("c.example",)),
         }
         client = GatewayHTTPClient(
             catalog=lambda: entries,
@@ -601,7 +594,7 @@ class TestGatewayClient:
             user_cache_secret="test-secret",
         )
         assert client.base_url == "https://inference-gateway.tinfoil.sh/"
-        assert client.models() == ["pinned"], "pins may name models the catalog doesn't list"
+        assert client.models() == ["pinned", "project"], "pins may name models the catalog doesn't list"
         assert client.replicas() == [], "a model's replicas are verified on its first request"
         with pytest.raises(ConfigurationError, match='model "unpinned" is not pinned'):
             client.ensure_verified("unpinned")
@@ -631,6 +624,15 @@ class TestGatewayClient:
         client.close()
         with pytest.raises(ConfigurationError, match="closed"):
             client.models()
+
+    def test_verifies_an_unpinned_model_against_its_catalog_project(self, network: Network) -> None:
+        entries: Catalog = {"m": CatalogEntry(project="tinfoil-inference/m", hosts=("replica.example",))}
+        network.serve("replica.example")
+        client = GatewayHTTPClient(url="https://gateway.example/", catalog=lambda: entries, user_cache_secret="s")
+        client.ensure_verified("m")
+        assert network.pins == [Pin(project="tinfoil-inference/m")], "the project is the only pin"
+        assert [v.reference for v in client.replicas()] == ["tinfoil-inference/m"]
+        client.close()
 
     def test_failed_refresh_discards_the_replicas_verification(self, network: Network) -> None:
         entries: Catalog = {"m": CatalogEntry("tinfoilsh/m", ("replica.example",))}
@@ -710,10 +712,6 @@ async def test_async_clients(network: Network) -> None:
 
     entries: Catalog = {"m": CatalogEntry("tinfoilsh/m", ("replica.example",))}
     network.serve("replica.example")
-    no_pins_cases: tuple[dict[str, ModelPin] | None, ...] = (None, {})
-    for no_pins in no_pins_cases:
-        with pytest.raises(ConfigurationError, match="at least one model pin"):
-            await AsyncGatewayHTTPClient.create(url="https://gateway.example/", model_pins=no_pins)
     entries = {**entries, "unpinned": CatalogEntry("tinfoilsh/unpinned", ("unpinned.example",))}
     requests = len(network.requests)
     gateway = await AsyncGatewayHTTPClient.create(
@@ -724,7 +722,7 @@ async def test_async_clients(network: Network) -> None:
         await gateway.ensure_verified("unpinned")
     with pytest.raises(ConfigurationError, match='model "unpinned" is not pinned'):
         await gateway.http_client.post(gateway.base_url + "chat/completions", json={"model": "unpinned"})
-    assert len(network.requests) == requests, "no pins, and an unpinned model, contact nothing"
+    assert len(network.requests) == requests, "an unpinned model contacts nothing"
     assert facts_of(await gateway.ensure_verified("m")).code_tag == "replica.example"
     assert [v.host for v in gateway.replicas()] == ["replica.example"]
     await gateway.close()
