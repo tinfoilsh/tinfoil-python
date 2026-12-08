@@ -88,8 +88,9 @@ class AsyncMode(Protocol):
 class TLSMode:
     """Pins connections to the attested TLS key. It owns the connections and refuses plaintext requests, which no
     pinned connection carries. It builds a pinned TLS context when it is created, and discards it, so that a Python
-    that can't offer the hybrid key exchange groups is a ConfigurationError when the client is constructed; each
-    transport that it creates builds its own."""
+    3.15 or later whose OpenSSL lacks X25519MLKEM768 is a ConfigurationError when the client is constructed; before
+    Python 3.15, nothing restricts the groups, so there is nothing to check. Each transport that it creates builds
+    its own context."""
 
     buffers_request_bodies = False
 
