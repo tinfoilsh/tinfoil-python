@@ -34,7 +34,7 @@ from tinfoil._ehbp import NO_HPKE_KEY, AsyncSealingTransport, SealingTransport, 
 from tinfoil._enclave import DEADLINE_EXCEEDED, FRESHNESS_EXPIRED, Enclave, is_fresh
 from tinfoil._errors import AttestationError, ConfigurationError, NetworkError, TinfoilError
 from tinfoil._keys import PeerLacksKeyError, key_rejection
-from tinfoil._tls import NO_TLS, AsyncPinnedTransport, PinnedTransport
+from tinfoil._tls import NO_TLS, AsyncPinnedTransport, PinnedTransport, pinned_ssl_context
 from tinfoil._types import DEFAULT_HTTP_TIMEOUT, EHBP, TLS, TimeoutTypes, Transport, VerificationAttempt
 from tinfoil._url import validate_proxy_url
 from tinfoil.verifier import VerificationReport, VerifiedFacts
@@ -87,15 +87,20 @@ class AsyncMode(Protocol):
 
 class TLSMode:
     """Pins connections to the attested TLS key. It owns the connections and refuses plaintext requests, which no
-    pinned connection carries."""
+    pinned connection carries. Its TLS context, which every transport that it creates shares, is built when the
+    mode is, so that a Python that can't offer the hybrid key exchange groups is a ConfigurationError when the
+    client is constructed."""
 
     buffers_request_bodies = False
+
+    def __init__(self) -> None:
+        self._ssl_context = pinned_ssl_context()
 
     def validate_request(self, request: httpx.Request) -> None:
         _validate_tls(request)
 
     def new_transport(self, verified: VerifiedFacts) -> httpx.BaseTransport:
-        return PinnedTransport(_tls_key(verified))
+        return PinnedTransport(_tls_key(verified), self._ssl_context)
 
 
 class AsyncTLSMode:
@@ -103,11 +108,14 @@ class AsyncTLSMode:
 
     buffers_request_bodies = False
 
+    def __init__(self) -> None:
+        self._ssl_context = pinned_ssl_context()
+
     def validate_request(self, request: httpx.Request) -> None:
         _validate_tls(request)
 
     def new_transport(self, verified: VerifiedFacts) -> httpx.AsyncBaseTransport:
-        return AsyncPinnedTransport(_tls_key(verified))
+        return AsyncPinnedTransport(_tls_key(verified), self._ssl_context)
 
 
 class EHBPMode:

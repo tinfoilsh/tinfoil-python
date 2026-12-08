@@ -154,6 +154,14 @@ client = OpenAIClient(http_client, api_key=os.environ["TINFOIL_API_KEY"])
 
 The proxy URL is where the proxy is mounted, not the API's base URL: the OpenAI client above sends to `https://proxy.example.com/tinfoil/v1/`, and the HTTP client's `base_url` is `https://proxy.example.com/tinfoil/`. `EnclaveHTTPClient` takes the same `transport`, and refuses a proxy URL on the enclave's own origin; leave the proxy URL unset to connect directly. `transport=TLS()` is the default.
 
+## TLS version and key exchange
+
+A pinned TLS connection, which the enclave and router clients use by default, offers TLS 1.3 only. On Python 3.15 and later, it also offers only the hybrid post-quantum key exchange groups `X25519MLKEM768`, `SecP256r1MLKEM768` and `SecP384r1MLKEM1024`, in that order, so that a server that accepts none of them fails the handshake instead of falling back to a classical key exchange. A handshake that fails this way, or with a server that doesn't accept TLS 1.3, is a `NetworkError`, and no request is sent. The hybrid groups need OpenSSL 3.5 or later, so on Python 3.15 or later linked to an older OpenSSL, constructing a client with the TLS transport is a `ConfigurationError`.
+
+Before Python 3.15, the `ssl` module has no setting for key exchange groups, so a pinned connection offers the groups that the linked OpenSSL offers by default. OpenSSL 3.5 and later offer `X25519MLKEM768` first, but they also offer classical groups, so on these Python versions the client doesn't refuse a server that accepts only a classical key exchange. Use Python 3.15 or later for a client that does.
+
+These settings belong to the TLS context of the pinned connections alone: the client changes no process-wide default, and an OpenSSL configuration that allows an older TLS version doesn't weaken them. The client's other connections, such as the attestation fetch, router discovery, relays, the gateway catalog and EHBP requests, keep the default TLS settings of `httpx`.
+
 ## Reaching only your own origin
 
 By default, a client fetches attestation documents directly from enclaves, and the router client fetches each candidate router, together with that router's attestation document, from `https://atc.tinfoil.sh/router-attestation`. A client that may reach only one origin, such as one behind a strict content security policy, or one that should not reveal its IP address to enclaves, fetches them through relays on that origin instead, beside an EHBP proxy for the requests themselves:
