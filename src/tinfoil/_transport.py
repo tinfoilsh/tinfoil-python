@@ -34,7 +34,7 @@ from tinfoil._ehbp import NO_HPKE_KEY, AsyncSealingTransport, SealingTransport, 
 from tinfoil._enclave import DEADLINE_EXCEEDED, FRESHNESS_EXPIRED, Enclave, is_fresh
 from tinfoil._errors import AttestationError, ConfigurationError, NetworkError, TinfoilError
 from tinfoil._keys import PeerLacksKeyError, key_rejection
-from tinfoil._tls import NO_TLS, AsyncPinnedTransport, PinnedTransport
+from tinfoil._tls import NO_TLS, AsyncPinnedTransport, PinnedTransport, pinned_ssl_context
 from tinfoil._types import DEFAULT_HTTP_TIMEOUT, EHBP, TLS, TimeoutTypes, Transport, VerificationAttempt
 from tinfoil._url import validate_proxy_url
 from tinfoil.verifier import VerificationReport, VerifiedFacts
@@ -87,9 +87,15 @@ class AsyncMode(Protocol):
 
 class TLSMode:
     """Pins connections to the attested TLS key. It owns the connections and refuses plaintext requests, which no
-    pinned connection carries."""
+    pinned connection carries. It builds a pinned TLS context when it is created, and discards it, so that a Python
+    3.15 or later whose OpenSSL lacks X25519MLKEM768 is a ConfigurationError when the client is constructed; before
+    Python 3.15, nothing restricts the groups, so there is nothing to check. Each transport that it creates builds
+    its own context."""
 
     buffers_request_bodies = False
+
+    def __init__(self) -> None:
+        pinned_ssl_context()
 
     def validate_request(self, request: httpx.Request) -> None:
         _validate_tls(request)
@@ -102,6 +108,9 @@ class AsyncTLSMode:
     """``TLSMode`` for asynchronous transports."""
 
     buffers_request_bodies = False
+
+    def __init__(self) -> None:
+        pinned_ssl_context()
 
     def validate_request(self, request: httpx.Request) -> None:
         _validate_tls(request)

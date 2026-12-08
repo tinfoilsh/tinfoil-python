@@ -221,6 +221,9 @@ class TLSServer:
     fingerprint: str
     requests: list[str]
     connections: list[int]
+    handshakes: list[tuple[str | None, str | None]]
+    """The TLS version and key exchange group of each completed handshake; the group is None before Python 3.15,
+    whose ``ssl`` module can't report it."""
 
     @property
     def context(self) -> ssl.SSLContext:
@@ -295,6 +298,7 @@ def server_context(leaf: pki.Issued, tmp_path: Path) -> ssl.SSLContext:
 def start_tls_server(leaf: pki.Issued, tmp_path: Path, *, body: bytes = b"ok", status: int = 200) -> TLSServer:
     requests: list[str] = []
     connections: list[int] = []
+    handshakes: list[tuple[str | None, str | None]] = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -328,7 +332,10 @@ def start_tls_server(leaf: pki.Issued, tmp_path: Path, *, body: bytes = b"ok", s
         def get_request(self) -> tuple[socket.socket, Any]:
             sock, address = super().get_request()
             connections.append(1)
-            return self.context.wrap_socket(sock, server_side=True), address
+            tls = self.context.wrap_socket(sock, server_side=True)
+            group = getattr(tls, "group", None)  # Python 3.15 and later
+            handshakes.append((tls.version(), group() if group is not None else None))
+            return tls, address
 
         def handle_error(self, request: Any, client_address: Any) -> None:
             # A connection the client closes after a failed pin check is expected.
@@ -338,7 +345,7 @@ def start_tls_server(leaf: pki.Issued, tmp_path: Path, *, body: bytes = b"ok", s
     server.context = server_context(leaf, tmp_path)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    return TLSServer(server, thread, cert_pubkey_fp(leaf.der), requests, connections)
+    return TLSServer(server, thread, cert_pubkey_fp(leaf.der), requests, connections, handshakes)
 
 
 def trust(ca: pki.Issued, tmp_path: Path) -> str:
