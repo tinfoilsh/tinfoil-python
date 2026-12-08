@@ -41,11 +41,11 @@ NO_HYBRID_GROUP = (
 """The message of the ConfigurationError for a TLS transport on a Python that can restrict the key exchange groups
 but whose OpenSSL lacks the hybrid post-quantum ones, with the OpenSSL version for ``{openssl}``."""
 HANDSHAKE_REFUSED = (
-    "TLS handshake with the enclave failed; a pinned connection requires TLS 1.3 and a hybrid post-quantum key "
-    "exchange: {cause}"
+    "TLS handshake with the enclave failed; a pinned connection offers only TLS 1.3 and, on Python 3.15 and later, "
+    "only hybrid post-quantum key exchange groups: {cause}"
 )
 """The message of the NetworkError for a pinned handshake that failed other than in a certificate check, such as
-with a server that accepts neither TLS 1.3 nor any of the groups that the client offers."""
+with a server that doesn't accept TLS 1.3, or one that accepts none of the groups that the client offers."""
 
 PINNED_GROUPS = ("X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024")
 """The key exchange groups that a pinned connection offers, in order of preference, where Python can restrict
@@ -68,10 +68,9 @@ class PinnedTransport(httpx.HTTPTransport):
     certificate checks. A connection that fails those checks or the pin is reported as a ``PeerLacksKeyError``,
     since no request reached the peer."""
 
-    def __init__(self, fingerprint: str, ssl_context: ssl.SSLContext | None = None) -> None:
+    def __init__(self, fingerprint: str) -> None:
         check = _pin(fingerprint)
-        if ssl_context is None:
-            ssl_context = pinned_ssl_context()
+        ssl_context = pinned_ssl_context()
         super().__init__(verify=ssl_context, http2=False, limits=_LIMITS)
         # The pool the parent built uses the default backend; the one that
         # checks the pin replaces it.
@@ -103,10 +102,9 @@ class PinnedTransport(httpx.HTTPTransport):
 class AsyncPinnedTransport(httpx.AsyncHTTPTransport):
     """``PinnedTransport`` for ``httpx.AsyncClient``."""
 
-    def __init__(self, fingerprint: str, ssl_context: ssl.SSLContext | None = None) -> None:
+    def __init__(self, fingerprint: str) -> None:
         check = _pin(fingerprint)
-        if ssl_context is None:
-            ssl_context = pinned_ssl_context()
+        ssl_context = pinned_ssl_context()
         super().__init__(verify=ssl_context, http2=False, limits=_LIMITS)
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=ssl_context,
@@ -298,7 +296,8 @@ def pinned_ssl_context() -> ssl.SSLContext:
 
 def is_handshake_error(err: BaseException) -> bool:
     """Whether ``err`` is a failure of the TLS handshake of a new connection other than a certificate check, such
-    as a server that accepts neither TLS 1.3 nor any of the groups that the client offers. No request byte was sent."""
+    as a server that doesn't accept TLS 1.3, or one that accepts none of the groups that the client offers. No
+    request byte was sent."""
     if not isinstance(err, httpx.ConnectError) or is_certificate_error(err):
         return False
     current: BaseException | None = err

@@ -87,20 +87,20 @@ class AsyncMode(Protocol):
 
 class TLSMode:
     """Pins connections to the attested TLS key. It owns the connections and refuses plaintext requests, which no
-    pinned connection carries. Its TLS context, which every transport that it creates shares, is built when the
-    mode is, so that a Python that can't offer the hybrid key exchange groups is a ConfigurationError when the
-    client is constructed."""
+    pinned connection carries. It builds a pinned TLS context when it is created, and discards it, so that a Python
+    that can't offer the hybrid key exchange groups is a ConfigurationError when the client is constructed; each
+    transport that it creates builds its own."""
 
     buffers_request_bodies = False
 
     def __init__(self) -> None:
-        self._ssl_context = pinned_ssl_context()
+        pinned_ssl_context()
 
     def validate_request(self, request: httpx.Request) -> None:
         _validate_tls(request)
 
     def new_transport(self, verified: VerifiedFacts) -> httpx.BaseTransport:
-        return PinnedTransport(_tls_key(verified), self._ssl_context)
+        return PinnedTransport(_tls_key(verified))
 
 
 class AsyncTLSMode:
@@ -109,13 +109,13 @@ class AsyncTLSMode:
     buffers_request_bodies = False
 
     def __init__(self) -> None:
-        self._ssl_context = pinned_ssl_context()
+        pinned_ssl_context()
 
     def validate_request(self, request: httpx.Request) -> None:
         _validate_tls(request)
 
     def new_transport(self, verified: VerifiedFacts) -> httpx.AsyncBaseTransport:
-        return AsyncPinnedTransport(_tls_key(verified), self._ssl_context)
+        return AsyncPinnedTransport(_tls_key(verified))
 
 
 class EHBPMode:

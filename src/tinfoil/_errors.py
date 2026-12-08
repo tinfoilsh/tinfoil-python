@@ -45,10 +45,10 @@ class ConfigurationError(TinfoilError):
 
 class NetworkError(TinfoilError):
     """The client could not reach what it needed: a network failure, a timeout or an HTTP error status while
-    fetching attestation material or the gateway catalog, a pinned TLS handshake with a server that accepts neither
-    TLS 1.3 nor a hybrid key exchange group that the client offers, or a gateway that keeps routing a request away
-    from its enclave. A failure to fetch a candidate router during discovery is not an error: discovery falls back.
-    Retry later."""
+    fetching attestation material or the gateway catalog, a pinned TLS handshake with a server that doesn't accept
+    TLS 1.3 or, on Python 3.15 and later, accepts none of the hybrid key exchange groups that the client offers, or
+    a gateway that keeps routing a request away from its enclave. A failure to fetch a candidate router during
+    discovery is not an error: discovery falls back. Retry later."""
 
     category = "network"
 

@@ -24,6 +24,7 @@ from tinfoil._fetch import get_bounded
 from tinfoil._keys import PeerLacksKeyError
 from tinfoil._tls import (
     CERT_MISMATCH,
+    HANDSHAKE_REFUSED,
     NO_TLS,
     PINNED_GROUPS,
     AsyncPinnedTransport,
@@ -332,7 +333,7 @@ print(ssl.create_default_context().maximum_version.name, ends[0].version(), grou
 
 
 def _assert_refused(err: NetworkError, server: TLSServer) -> None:
-    assert "requires TLS 1.3 and a hybrid post-quantum key exchange" in err.message
+    assert err.message.startswith(HANDSHAKE_REFUSED.split("{")[0])
     assert isinstance(err.__cause__, httpx.ConnectError)
     assert is_handshake_error(err.__cause__)
     assert not is_certificate_error(err)
