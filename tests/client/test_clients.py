@@ -52,6 +52,7 @@ from tinfoil._tls import PinnedTransport
 from tinfoil._transport import CLIENT_CLOSED
 from tinfoil._trust import AuthorizedBy, EitherPin, EmbeddedConfig, ProjectPin, RepoPin, SignedBy, Trust
 from tinfoil._types import EHBP
+from tinfoil.verifier._document.collateral.collateral import FORMAT_V2, FORMAT_V3
 from tinfoil.verifier import (
     CRYPTO_MATERIAL_ID_HPKE_PQ,
     KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
@@ -635,9 +636,7 @@ class TestGatewayClient:
         )
         verified = facts_of(client.ensure_verified("m"))
         assert verified.code_tag == "replica.example"
-        assert network.pins == [Pin(repo="tinfoilsh/m", project="tinfoilsh/m")], (
-            "a model reference is pinned in both namespaces"
-        )
+        assert network.pins == [Pin(repo="tinfoilsh/m")], "a model pin names its repository only"
         fetched = network.requests[-1]
         assert fetched.url.host == "gateway.example", "attestation is fetched through the gateway"
         assert fetched.url.params["enclave"] == "replica.example"
@@ -645,6 +644,39 @@ class TestGatewayClient:
         client.close()
         with pytest.raises(ConfigurationError, match="closed"):
             client.models()
+
+    @pytest.mark.parametrize(
+        ("collateral", "want"),
+        [
+            # A registry project named like the pinned repository has an unrelated owner.
+            (FORMAT_V3, "only a GitHub repository is pinned"),
+            # The pinned repository's own collateral satisfies the pin and reaches its reference values, which
+            # this document lacks.
+            (FORMAT_V2, "sigstore-code/v1 reference-values entry"),
+        ],
+    )
+    def test_a_pinned_model_is_verified_against_its_repository_only(
+        self, network: Network, monkeypatch: pytest.MonkeyPatch, collateral: str, want: str
+    ) -> None:
+        def verify(_: Verifier, doc: bytes, nonce: bytes, pin: Pin) -> VerificationReport:
+            network.pins.append(pin)
+            _, document = document_builder.build(nonce, collateral_format=collateral, collateral_entries=[])
+            return _REAL_VERIFY(Verifier(), document, nonce, pin)
+
+        monkeypatch.setattr(Verifier, "verify_v3", verify)
+        entries: Catalog = {"m": CatalogEntry("tinfoilsh/m", ("replica.example",))}
+        network.serve("replica.example")
+        client = GatewayHTTPClient(
+            model_pins=PINS, url="https://gateway.example/", catalog=lambda: entries, user_cache_secret="s"
+        )
+        with pytest.raises(AttestationError) as rejected:
+            client.http_client.post(client.base_url + "chat/completions", json={"model": "m"})
+        assert isinstance(rejected.value.__cause__, VerificationError)
+        assert rejected.value.__cause__.layer == LAYER_PROVENANCE
+        assert re.search(want, str(rejected.value.__cause__)), rejected.value.__cause__
+        assert set(network.pins) == {Pin(repo="tinfoilsh/m")}, "every attempt pins the repository only"
+        assert not any(r.url.path.endswith("/chat/completions") for r in network.requests), "the body is not sent"
+        client.close()
 
     def test_verifies_an_unpinned_model_against_its_catalog_project(self, network: Network) -> None:
         entries: Catalog = {"m": CatalogEntry(project="tinfoil-inference/m", hosts=("replica.example",))}

@@ -264,7 +264,10 @@ class TestPolicy:
         assert replica.pin() == Pin(project="tinfoil-inference/project")
         assert policy.verifier_for(replica) is policy.verifier
         _, replica = policy.resolve("pinned", entries)
-        assert replica.pin() == Pin(repo="tinfoilsh/pinned", project="tinfoilsh/pinned"), "a pin takes precedence"
+        assert replica.pin() == Pin(repo="tinfoilsh/pinned"), (
+            "a pin takes precedence, and names the repository only: a registry project of the same name has an "
+            "unrelated owner"
+        )
         for model in ("repository", "elsewhere", "revision", "missing"):
             with pytest.raises(ConfigurationError, match=f'model "{model}" is not pinned and has no valid bare'):
                 policy.resolve(model, entries)
