@@ -67,7 +67,21 @@ KEY_SPKI_V1_FORMAT = "https://tinfoil.sh/key/spki/v1"
 """A complete DER-encoded SubjectPublicKeyInfo as lowercase hex. Consumers validate the key algorithm for their
 protocol."""
 KEY_X25519_HPKE_V1_FORMAT = "https://tinfoil.sh/key/x25519-hpke/v1"
-"""A raw 32-byte X25519 public key (RFC 7748) used for HPKE (RFC 9180)."""
+"""A raw 32-byte X25519 public key (RFC 7748) used for HPKE (RFC 9180) with the KEM DHKEM(X25519, HKDF-SHA256),
+``kem_id`` 0x0020."""
+KEY_MLKEM768_X25519_HPKE_V1_FORMAT = "https://tinfoil.sh/key/mlkem768-x25519-hpke/v1"
+"""A raw 1216-byte MLKEM768-X25519 (X-Wing) public key used for HPKE with the hybrid post-quantum KEM of that
+name, ``kem_id`` 0x647a: the 1184-byte ML-KEM-768 encapsulation key followed by the 32-byte X25519 key. The
+verifier checks only its size; the FIPS 203 encapsulation key check belongs to the consumer that seals to it."""
+HPKE_KEY_FORMATS = (KEY_X25519_HPKE_V1_FORMAT, KEY_MLKEM768_X25519_HPKE_V1_FORMAT)
+"""The formats that an ``hpke`` crypto-material item can carry; each names the KEM that seals to the key."""
+
+# The exact data size, in bytes, of each known key format.
+_KEY_SIZES = {
+    KEY_SPKI_FP_SHA256_V1_FORMAT: 32,
+    KEY_X25519_HPKE_V1_FORMAT: 32,
+    KEY_MLKEM768_X25519_HPKE_V1_FORMAT: 1216,
+}
 
 # Conventional identifiers.
 CRYPTO_MATERIAL_ID_TLS = "tls"
@@ -450,10 +464,11 @@ def _parse_crypto_material(encoded: str) -> tuple[tuple[CryptoMaterialItem, ...]
         if item.id in seen:
             raise DocumentError(f"duplicate crypto_material item id {item.id!r}")
         seen.add(item.id)
-        if item.format in (KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT):
-            # Known key formats are exactly 32 bytes; reject short, empty or
-            # odd-length material before callers trust it.
-            decode_lower_hex(f"crypto_material item {item.id!r} data", item.data, 32)
+        size = _KEY_SIZES.get(item.format)
+        if size is not None:
+            # Known key formats have an exact size; reject short, long, empty
+            # or odd-length material before callers trust it.
+            decode_lower_hex(f"crypto_material item {item.id!r} data", item.data, size)
         else:
             # Unknown formats still must carry non-empty, decodable lowercase
             # hex: the character class alone would admit odd-length strings

@@ -23,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_ALL = (
     "CRYPTO_MATERIAL_ID_HPKE",
     "CRYPTO_MATERIAL_ID_TLS",
+    "KEY_MLKEM768_X25519_HPKE_V1_FORMAT",
     "KEY_SPKI_FP_SHA256_V1_FORMAT",
     "KEY_SPKI_V1_FORMAT",
     "KEY_X25519_HPKE_V1_FORMAT",
@@ -98,6 +99,7 @@ EXPECTED_ALL = (
 CONSTANTS = (
     "CRYPTO_MATERIAL_ID_HPKE",
     "CRYPTO_MATERIAL_ID_TLS",
+    "KEY_MLKEM768_X25519_HPKE_V1_FORMAT",
     "KEY_SPKI_FP_SHA256_V1_FORMAT",
     "KEY_SPKI_V1_FORMAT",
     "KEY_X25519_HPKE_V1_FORMAT",
@@ -338,6 +340,7 @@ def report(result: VerificationReport) -> str:
         fail("an accepted report has no verified facts")
     fp: str | None = verified.tls_public_key_fp
     key: str | None = verified.hpke_public_key
+    key_format: str | None = verified.hpke_public_key_format
     data: str | None = crypto_material_data(verified.crypto_material, "tls", "format")
     expires: datetime | None = verified.freshness_expires_at
     name = verified.config.name if verified.config is not None else ""
@@ -346,7 +349,7 @@ def report(result: VerificationReport) -> str:
     registers: list[Register | None] = pins(verified.code_measurement)
     return "".join(
         (verified.code_digest, verified.code_tag, verified.config_repo, describe(verified.enclave_measurement),
-         fp or "", key or "", data or "", str(expires), name, runtime_tag, verified_at.isoformat(),
+         fp or "", key or "", key_format or "", data or "", str(expires), name, runtime_tag, verified_at.isoformat(),
          str(len(registers)), verified.to_json(), verified.to_json(indent=2),
          str(verified.to_dict()), str(source_of(verified)), result.to_json())
     )

@@ -10,8 +10,8 @@ from typing import Any, Final, Literal, TypeAlias
 from tinfoil.verifier._document.document import (
     CRYPTO_MATERIAL_ID_HPKE,
     CRYPTO_MATERIAL_ID_TLS,
+    HPKE_KEY_FORMATS,
     KEY_SPKI_FP_SHA256_V1_FORMAT,
-    KEY_X25519_HPKE_V1_FORMAT,
     CryptoMaterialItem,
 )
 from tinfoil.verifier._measurement import SEVSNP, Expected, ExpectedSEVSNP, Measurement
@@ -140,9 +140,19 @@ class VerifiedFacts:
 
     @property
     def hpke_public_key(self) -> str | None:
-        """The endorsed HPKE public key: the ``hpke`` crypto-material entry in the X25519 HPKE format, or None when
-        the document endorses no such entry, including an ``hpke`` entry in another format."""
-        return self.crypto_material_data(CRYPTO_MATERIAL_ID_HPKE, KEY_X25519_HPKE_V1_FORMAT)
+        """The endorsed HPKE public key: the data of the ``hpke`` crypto-material entry in either HPKE key format,
+        ``KEY_X25519_HPKE_V1_FORMAT`` or ``KEY_MLKEM768_X25519_HPKE_V1_FORMAT``, or None when the document endorses
+        no such entry, including an ``hpke`` entry in another format. ``hpke_public_key_format`` names its format,
+        which names the KEM that seals to it."""
+        item = hpke_key_item(self.crypto_material)
+        return None if item is None else item.data
+
+    @property
+    def hpke_public_key_format(self) -> str | None:
+        """The format of ``hpke_public_key``, ``KEY_X25519_HPKE_V1_FORMAT`` or ``KEY_MLKEM768_X25519_HPKE_V1_FORMAT``,
+        or None when it is None."""
+        item = hpke_key_item(self.crypto_material)
+        return None if item is None else item.format
 
     def crypto_material_data(self, item_id: str, item_format: str) -> str | None:
         """The endorsed lowercase-hex data for exactly ``item_id`` and ``item_format``, or None when the document
@@ -208,6 +218,14 @@ def json_text(value: dict[str, Any], indent: int | None) -> str:
     if indent is None:
         return json.dumps(value, separators=(",", ":"))
     return json.dumps(value, indent=indent)
+
+
+def hpke_key_item(items: tuple[CryptoMaterialItem, ...]) -> CryptoMaterialItem | None:
+    """The ``hpke`` item among ``items`` when it is in either HPKE key format, or None otherwise."""
+    for item in items:
+        if item.id == CRYPTO_MATERIAL_ID_HPKE and item.format in HPKE_KEY_FORMATS:
+            return item
+    return None
 
 
 def crypto_material_data(items: tuple[CryptoMaterialItem, ...], item_id: str, item_format: str) -> str | None:
