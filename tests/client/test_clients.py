@@ -52,7 +52,6 @@ from tinfoil._tls import PinnedTransport
 from tinfoil._transport import CLIENT_CLOSED
 from tinfoil._trust import AuthorizedBy, EitherPin, EmbeddedConfig, ProjectPin, RepoPin, SignedBy, Trust
 from tinfoil._types import EHBP
-from tinfoil.verifier._document.collateral.collateral import FORMAT_V2, FORMAT_V3
 from tinfoil.verifier import (
     CRYPTO_MATERIAL_ID_HPKE_PQ,
     KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
@@ -67,6 +66,7 @@ from tinfoil.verifier import (
     VerifiedFacts,
     Verifier,
 )
+from tinfoil.verifier._document.collateral.collateral import FORMAT_V2, FORMAT_V3
 
 Handler = Callable[[httpx.Request], httpx.Response]
 ATTESTATION_PATH = "/.well-known/tinfoil-attestation"
@@ -658,7 +658,7 @@ class TestGatewayClient:
     def test_a_pinned_model_is_verified_against_its_repository_only(
         self, network: Network, monkeypatch: pytest.MonkeyPatch, collateral: str, want: str
     ) -> None:
-        def verify(_: Verifier, doc: bytes, nonce: bytes, pin: Pin) -> VerificationReport:
+        def verify(self: Verifier, doc: bytes, nonce: bytes, pin: Pin) -> VerificationReport:
             network.pins.append(pin)
             _, document = document_builder.build(nonce, collateral_format=collateral, collateral_entries=[])
             return _REAL_VERIFY(Verifier(), document, nonce, pin)
