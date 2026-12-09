@@ -193,14 +193,15 @@ The attestation relay serves `GET {url}/.well-known/tinfoil-attestation?nonce=..
 
 ## The gateway
 
-Tinfoil's gateway serves many models behind one URL; a gateway client seals each request to a verified replica of the model that the request names. `model_pins` pins a model to the GitHub repository that its replicas must run; a replica that attests through a config registry project of the same name doesn't satisfy the pin, because the two namespaces have unrelated owners. A gateway client serves the models that its `model_pins` name, and a model without a pin only from the `tinfoil-inference` config registry project that the gateway's catalog names for it; a request for any other model fails with a `ConfigurationError` without contacting a replica. `policy` applies to the models without a pin and to the pins that set none; a pin's own `policy` replaces it. The gateway clients are experimental and may change in a later release.
+Tinfoil's gateway serves many models behind one URL; a gateway client seals each request to a verified replica of the model that the request names. `model_pins` maps a model name to a `ModelPin`, which pins the model to the `tinfoil-inference` config registry project that its replicas must attest through: `ModelPin(project="tinfoil-inference/<name>[@revision][@sha256:<digest>]")`. Replicas are verified against the complete reference, so that a pinned revision or digest that a replica's config doesn't match fails before the request body is sent, and a catalog entry that names another project is an `AttestationError` before any replica is contacted. `ModelPin`'s `repo` field is deprecated and emits a `DeprecationWarning`: it pins a model to a `tinfoilsh` GitHub repository instead, which only v2 collateral matches, while Tinfoil's model enclaves attest through `tinfoil-inference` projects, and it will be removed with v2 collateral. A pin names exactly one of `project` and `repo`, and neither is satisfied by collateral from the other namespace under the same name, because the two namespaces have unrelated owners. A gateway client serves the models that its `model_pins` name, and a model without a pin only from the `tinfoil-inference` config registry project that the gateway's catalog names for it; a request for any other model fails with a `ConfigurationError` without contacting a replica. `policy` applies to the models without a pin and to the pins that set none; a pin's own `policy` replaces it. The gateway clients are experimental and may change in a later release.
 
 ```python
 import os
 
-from tinfoil import GatewayHTTPClient, OpenAIClient
+from tinfoil import GatewayHTTPClient, ModelPin, OpenAIClient
 
-http_client = GatewayHTTPClient()
+# Serve "gpt-oss-120b" only from the config registry project that it is pinned to.
+http_client = GatewayHTTPClient(model_pins={"gpt-oss-120b": ModelPin(project="tinfoil-inference/gpt-oss-120b")})
 client = OpenAIClient(http_client, api_key=os.environ["TINFOIL_API_KEY"])
 ```
 

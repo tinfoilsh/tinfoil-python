@@ -4,6 +4,8 @@ The client verifies enclaves with version 3 of Tinfoil's attestation format, thr
 
 ## From 0.16.0
 
+`ModelPin` takes a config registry project, `ModelPin(project="tinfoil-inference/<name>[@revision][@sha256:<digest>]")`, and a gateway client verifies a pinned model's replicas against that complete reference. Its `repo` field is deprecated and emits a `DeprecationWarning`: a repository pin matches only v2 collateral, while Tinfoil's model enclaves attest through `tinfoil-inference` projects, and `repo` will be removed with v2 collateral. Replace `ModelPin("tinfoilsh/<name>")` with `ModelPin(project="tinfoil-inference/<name>")`. A pin that names both `project` and `repo`, or neither, is a `ConfigurationError` when the client is constructed, as is a project outside `tinfoil-inference`. A request for a pinned model whose catalog entry names another project is an `AttestationError` before any replica is contacted, and one whose entry names no `tinfoil-inference` project, such as an entry that names only a repository, is a `ConfigurationError`. A repository pin keeps working as before, and it is never satisfied by a registry project of the same name.
+
 A document may now carry an optional `hpke-pq` item, an MLKEM768-X25519 key, which `VerifiedFacts.hpke_pq_public_key` returns and whose fingerprint the report shows as `hpke_pq_public_key_fp`. The EHBP transport seals to it in preference to the `hpke` key wherever `cryptography` has ML-KEM, but it still requires the `hpke` item, so that a document with only an `hpke-pq` key is an `AttestationError` under EHBP; the TLS transport needs neither. An `hpke-pq` item in any other format is an `AttestationError` under either transport.
 
 ## From 0.16.0rc5
@@ -40,7 +42,7 @@ The pre-releases configured clients with options that were checked against each 
 | `tinfoil.Pin` | Removed; `tinfoil.verifier.Pin` stays for the verifier |
 | `client.pin` | `client.trust` on the enclave clients, which returns the trust argument. The router clients have neither: the router's trust is fixed |
 | `verifier=Verifier(...)` on a client | `policy=Policy(...)`, a `tinfoil.verifier.Policy`; the client builds the verifier, and an invalid policy is a `ConfigurationError` |
-| `ModelPin(repo, verifier)` | `ModelPin(repo, policy)`; `None` inherits the gateway's policy |
+| `ModelPin(repo, verifier)` | `ModelPin(project=p, policy=policy)`; `None` inherits the gateway's policy. `ModelPin(repo, policy)` still works but is deprecated |
 | `pinned_models_only=True` on a gateway client | Removed; a gateway client serves the models that it has pins for, and a model without a pin only from the `tinfoil-inference` config registry project that the gateway's catalog names for it. A request for any other model is a `ConfigurationError`. The gateway's `policy` applies to the models without a pin and to the pins that set none |
 | `transport_mode="tls"` | `transport=TLS()`, or nothing: it is the default |
 | `transport_mode="ehbp"` | `transport=EHBP()` |

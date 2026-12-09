@@ -47,6 +47,8 @@ pythonpath = ["conformance"]
 # of production AMD VCEK certificates is re-stated for the test run.
 filterwarnings = [
     "ignore:^Parsed a serial number which wasn't positive:cryptography.utils.CryptographyDeprecationWarning",
+    # The SDK's own tests use the deprecated repository pins only where they say so.
+    "error:ModelPin.repo is deprecated:DeprecationWarning",
 ]
 
 [tool.ruff]

@@ -22,8 +22,9 @@ import json
 import secrets
 import threading
 import time
+import warnings
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Generic, Protocol, TypeVar
 
 import httpx
@@ -133,15 +134,36 @@ Catalog = Mapping[str, CatalogEntry]
 """Model names to their untrusted repository, project and replica entries."""
 
 
+REPO_PIN_DEPRECATED = (
+    "ModelPin.repo is deprecated: a repository pin matches only v2 collateral, and Tinfoil's model enclaves attest "
+    f"through {TRUSTED_PROJECT_NAMESPACE} config registry projects. Pin the model with "
+    f'ModelPin(project="{TRUSTED_PROJECT_NAMESPACE}<name>") instead; repo will be removed with v2 collateral.'
+)
+
+
 @dataclass(frozen=True, slots=True)
 class ModelPin:
-    """Pins a model to the GitHub repository ``tinfoilsh/name[@tag][@sha256:digest]``: its replicas must attest
-    through that repository, and a config registry project of the same name doesn't satisfy the pin. ``policy`` is
-    the pin's verification policy, a ``tinfoil.verifier.Policy``: None inherits the gateway's, and one that is set
-    replaces it entirely, so a field that it leaves unset takes the default rather than the gateway's value."""
+    """Pins a model to a config registry project, ``project``, ``tinfoil-inference/name[@revision][@sha256:digest]``:
+    the model's replicas must attest through that project, under the complete reference, and a GitHub repository of
+    the same name doesn't satisfy the pin. ``policy`` is the pin's verification policy, a
+    ``tinfoil.verifier.Policy``: None inherits the gateway's, and one that is set replaces it entirely, so a field
+    that it leaves unset takes the default rather than the gateway's value.
 
-    repo: str
+    ``repo`` is deprecated. It pins a model to the GitHub repository ``tinfoilsh/name[@tag][@sha256:digest]``
+    instead, which only v2 collateral matches, while Tinfoil's model enclaves attest through ``tinfoil-inference``
+    projects; it will be removed with v2 collateral. Setting it emits a ``DeprecationWarning``. A pin names exactly
+    one of ``project`` and ``repo``; one that names both, or neither, is a ``ConfigurationError`` when the gateway
+    client is constructed."""
+
+    repo: str | None = None
+    """Deprecated: use ``project``."""
     policy: Policy | None = None
+    project: str | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.repo is not None:
+            # __post_init__ runs from the generated __init__, so the caller is two frames up.
+            warnings.warn(REPO_PIN_DEPRECATED, DeprecationWarning, stacklevel=3)
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,19 +278,21 @@ class _Replica:
     model: str
 
     def pin(self) -> Pin:
-        """What a replica is verified against."""
+        """What a replica is verified against: a project, pinned or from the catalog, or a pinned repository. The
+        two namespaces have unrelated owners, so neither is satisfied by the other's collateral under the same
+        name."""
         if self.ref.startswith(TRUSTED_PROJECT_NAMESPACE):
             return Pin(project=self.ref)
-        # A pin names a GitHub repository only: a registry project of the same name has an unrelated owner, so its
-        # collateral doesn't satisfy the pin.
         return Pin(repo=self.ref)
 
 
 @dataclass(frozen=True, slots=True)
 class _PinnedModel:
-    """A model pin with the verifier that its policy selects."""
+    """A model pin with the verifier that its policy selects. ``ref`` is the pinned project, or the deprecated
+    pinned repository when ``is_project`` is false."""
 
-    repo: str
+    ref: str
+    is_project: bool
     verifier: Verifier
 
 
@@ -285,16 +309,22 @@ class _Policy:
         for model, pin in (model_pins or {}).items():
             if not isinstance(pin, ModelPin):
                 raise ConfigurationError(f'model pin "{model}" must be a ModelPin value, not {type(pin).__name__}')
-            if not model.strip() or not pin.repo.startswith(TRUSTED_REPO_OWNER):
-                raise ConfigurationError(
-                    f'model pin "{model}" repository "{pin.repo}" must belong to {TRUSTED_REPO_OWNER}'
-                )
+            if not model.strip():
+                raise ConfigurationError(f'model pin "{model}" must name a model')
+            if (pin.project is None) == (pin.repo is None):
+                raise ConfigurationError(f'model pin "{model}" must name exactly one of project and repo')
+            is_project = pin.project is not None
+            ref = pin.project if is_project else pin.repo
+            owner = TRUSTED_PROJECT_NAMESPACE if is_project else TRUSTED_REPO_OWNER
+            if not isinstance(ref, str) or not ref.startswith(owner):
+                kind = "project" if is_project else "repository"
+                raise ConfigurationError(f'model pin "{model}" {kind} "{ref}" must belong to {owner}')
             try:
-                parse_reference(pin.repo)
+                parse_reference(ref)
             except ValueError as err:
                 raise ConfigurationError(f'model "{model}": {err}') from err
             pinned = verifier if pin.policy is None else new_verifier(None, pin.policy)
-            self.pins[model] = _PinnedModel(repo=pin.repo, verifier=pinned)
+            self.pins[model] = _PinnedModel(ref=ref, is_project=is_project, verifier=pinned)
 
     def resolve(self, model: str, catalog: Catalog) -> tuple[tuple[str, ...], _Replica]:
         """The hosts that serve ``model`` and the replica key that its requests are verified under. A model that has
@@ -308,15 +338,24 @@ class _Policy:
                     "with replicas in the gateway catalog"
                 )
             return entry.hosts, _Replica(host="", ref=entry.project, model=model)
+        name = pin.ref.split("@", 1)[0]
+        if pin.is_project:
+            if entry is None or not entry.trusted_project():
+                raise ConfigurationError(
+                    f'model "{model}" has no valid bare {TRUSTED_PROJECT_NAMESPACE} project with replicas '
+                    "in the gateway catalog"
+                )
+            if entry.project != name:
+                raise AttestationError(f'model "{model}": expected project "{name}", gateway offered "{entry.project}"')
+            return entry.hosts, _Replica(host="", ref=pin.ref, model=model)
         if entry is None or not entry.trusted_repo():
             raise ConfigurationError(
                 f'model "{model}" has no valid bare {TRUSTED_REPO_OWNER} repository with replicas '
                 "in the gateway catalog"
             )
-        repo = pin.repo.split("@", 1)[0]
-        if entry.repo != repo:
-            raise AttestationError(f'model "{model}": expected repository "{repo}", gateway offered "{entry.repo}"')
-        return entry.hosts, _Replica(host="", ref=pin.repo, model=model)
+        if entry.repo != name:
+            raise AttestationError(f'model "{model}": expected repository "{name}", gateway offered "{entry.repo}"')
+        return entry.hosts, _Replica(host="", ref=pin.ref, model=model)
 
     def verifier_for(self, replica: _Replica) -> Verifier:
         """The verifier that a replica of ``replica`` is verified under: that of its pin, or the gateway's without

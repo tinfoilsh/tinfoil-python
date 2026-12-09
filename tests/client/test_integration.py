@@ -239,6 +239,18 @@ async def test_async_router_discovery_through_a_router_attestation_relay() -> No
 
 
 def test_gateway_serves_a_pinned_model(catalog: Catalog) -> None:
+    # Pin each model that the catalog names a project for to that project.
+    pins = {model: ModelPin(project=entry.project) for model, entry in catalog.items() if entry.trusted_project()}
+    if not pins:
+        pytest.skip("the gateway's catalog names no project")
+    with GatewayHTTPClient(model_pins=pins, catalog=lambda: catalog, user_cache_secret=CACHE_SECRET) as gateway:
+        assert gateway.models() == sorted(pins)
+        model = min(pins)
+        assert verified_references(gateway, model) == {catalog[model].project}
+
+
+@pytest.mark.filterwarnings("ignore:ModelPin.repo is deprecated:DeprecationWarning")
+def test_gateway_serves_a_model_pinned_to_a_repository(catalog: Catalog) -> None:
     # Pin each model that the catalog names no project for to the repository that it names.
     pins = {model: ModelPin(entry.repo) for model, entry in catalog.items() if not entry.trusted_project()}
     if not pins:
