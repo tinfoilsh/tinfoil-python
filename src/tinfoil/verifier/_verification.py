@@ -9,8 +9,10 @@ from typing import Any, Final, Literal, TypeAlias
 
 from tinfoil.verifier._document.document import (
     CRYPTO_MATERIAL_ID_HPKE,
+    CRYPTO_MATERIAL_ID_HPKE_PQ,
     CRYPTO_MATERIAL_ID_TLS,
     HPKE_KEY_FORMATS,
+    KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
     KEY_SPKI_FP_SHA256_V1_FORMAT,
     CryptoMaterialItem,
 )
@@ -154,6 +156,15 @@ class VerifiedFacts:
         item = hpke_key_item(self.crypto_material)
         return None if item is None else item.format
 
+    @property
+    def hpke_pq_public_key(self) -> str | None:
+        """The endorsed post-quantum HPKE public key: the data of the optional ``hpke-pq`` crypto-material entry,
+        which is always in ``KEY_MLKEM768_X25519_HPKE_V1_FORMAT``, or None when the document endorses no such entry,
+        including an ``hpke-pq`` entry in another format. A consumer that can use MLKEM768-X25519 seals to it in
+        preference to ``hpke_public_key``."""
+        item = hpke_pq_key_item(self.crypto_material)
+        return None if item is None else item.data
+
     def crypto_material_data(self, item_id: str, item_format: str) -> str | None:
         """The endorsed lowercase-hex data for exactly ``item_id`` and ``item_format``, or None when the document
         endorses no such item. Lookup does not refresh evidence or enforce ``freshness_expires_at``."""
@@ -224,6 +235,14 @@ def hpke_key_item(items: tuple[CryptoMaterialItem, ...]) -> CryptoMaterialItem |
     """The ``hpke`` item among ``items`` when it is in either HPKE key format, or None otherwise."""
     for item in items:
         if item.id == CRYPTO_MATERIAL_ID_HPKE and item.format in HPKE_KEY_FORMATS:
+            return item
+    return None
+
+
+def hpke_pq_key_item(items: tuple[CryptoMaterialItem, ...]) -> CryptoMaterialItem | None:
+    """The ``hpke-pq`` item among ``items`` when it is in the MLKEM768-X25519 format, or None otherwise."""
+    for item in items:
+        if item.id == CRYPTO_MATERIAL_ID_HPKE_PQ and item.format == KEY_MLKEM768_X25519_HPKE_V1_FORMAT:
             return item
     return None
 

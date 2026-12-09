@@ -73,6 +73,11 @@ that served the document; the caller must bind its traffic to them:
   MLKEM768-X25519 for `KEY_MLKEM768_X25519_HPKE_V1_FORMAT`. The verifier
   checks only the key's size; check a hybrid key's ML-KEM-768 part with the
   encapsulation key check of FIPS 203 Section 7.2 before sealing to it.
+- `verified.hpke_pq_public_key`: the optional `hpke-pq` key, always an
+  MLKEM768-X25519 key. Where you can use MLKEM768-X25519, encrypt to this key
+  instead of `hpke_public_key` when it is set; the enclave holds both keys.
+  A failed ML-KEM check on it is a failure, not a reason to fall back to the
+  `hpke` key.
 - `verified.freshness_expires_at`: stop using the result at this instant
   and verify a fresh document. It is the earliest approval/freshness deadline
   or current CPU collateral expiry, including when every reference is embedded.
@@ -215,9 +220,10 @@ the document's CPU evidence names, and, once the policy step resolved it,
 check of that step failed. `measured`, a `MeasuredFacts`, is set once the
 envelope passed: the `cpu` evidence, whose `measurement` is every register
 that the hardware measured, set only once the quote authenticated, and the
-`tls_public_key_fp` and `hpke_public_key_fp` that the document endorses. The
-HPKE fingerprint is the lowercase-hex SHA-256 of the key's bytes
-(`hpke_public_key_fp(key)` computes it), never the key itself. In a rejected
+`tls_public_key_fp`, `hpke_public_key_fp` and `hpke_pq_public_key_fp` that
+the document endorses. An HPKE fingerprint is the lowercase-hex SHA-256 of the
+key's bytes (`hpke_public_key_fp(key)` computes it for either item), never the
+key itself. In a rejected
 report the fingerprints are the document's claim, unverified: only the policy
 step binds the keys to the enclave.
 
@@ -255,7 +261,7 @@ JSON form that every Tinfoil SDK writes, as a `dict` of JSON values, and
   ],
   "partial_facts": {
     "expected": {"config_repo": "...", "artifact": {}, "code_measurement": {}, "measurement": {}},
-    "measured": {"cpu_measurement": {}, "tls_public_key_fp": "<hex>", "hpke_public_key_fp": "<hex>"}
+    "measured": {"cpu_measurement": {}, "tls_public_key_fp": "<hex>", "hpke_public_key_fp": "<hex>", "hpke_pq_public_key_fp": "<hex>"}
   },
   "metadata": {
     "verified_at": "2026-11-24T16:00:00Z",
