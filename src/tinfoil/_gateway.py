@@ -135,9 +135,10 @@ Catalog = Mapping[str, CatalogEntry]
 
 @dataclass(frozen=True, slots=True)
 class ModelPin:
-    """Pins a model to ``tinfoilsh/name[@tag][@sha256:digest]``. ``policy`` is the pin's verification policy, a
-    ``tinfoil.verifier.Policy``: None inherits the gateway's, and one that is set replaces it entirely, so a field
-    that it leaves unset takes the default rather than the gateway's value."""
+    """Pins a model to the GitHub repository ``tinfoilsh/name[@tag][@sha256:digest]``: its replicas must attest
+    through that repository, and a config registry project of the same name doesn't satisfy the pin. ``policy`` is
+    the pin's verification policy, a ``tinfoil.verifier.Policy``: None inherits the gateway's, and one that is set
+    replaces it entirely, so a field that it leaves unset takes the default rather than the gateway's value."""
 
     repo: str
     policy: Policy | None = None
@@ -258,8 +259,9 @@ class _Replica:
         """What a replica is verified against."""
         if self.ref.startswith(TRUSTED_PROJECT_NAMESPACE):
             return Pin(project=self.ref)
-        # Tinfoil owns model names in both namespaces.
-        return Pin(repo=self.ref, project=self.ref)
+        # A pin names a GitHub repository only: a registry project of the same name has an unrelated owner, so its
+        # collateral doesn't satisfy the pin.
+        return Pin(repo=self.ref)
 
 
 @dataclass(frozen=True, slots=True)
