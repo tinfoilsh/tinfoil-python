@@ -76,8 +76,9 @@ that served the document; the caller must bind its traffic to them:
 - `verified.hpke_pq_public_key`: the optional `hpke-pq` key, always an
   MLKEM768-X25519 key. Where you can use MLKEM768-X25519, encrypt to this key
   instead of `hpke_public_key` when it is set; the enclave holds both keys.
-  A failed ML-KEM check on it is a failure, not a reason to fall back to the
-  `hpke` key.
+  Where you seal to it, a failed ML-KEM check on it is a failure, not a
+  reason to fall back to the `hpke` key. Where you can't use MLKEM768-X25519,
+  ignore it and use the `hpke` key.
 - `verified.freshness_expires_at`: stop using the result at this instant
   and verify a fresh document. It is the earliest approval/freshness deadline
   or current CPU collateral expiry, including when every reference is embedded.

@@ -214,8 +214,9 @@ def _tls_key(verified: VerifiedFacts) -> str:
 def _sealing_key(verified: VerifiedFacts) -> tuple[str, str] | None:
     """The attested HPKE key to seal to and its format: the ``hpke-pq`` key when the document carries one and the
     platform implements MLKEM768-X25519, and the ``hpke`` key otherwise. None when that key is hybrid and the
-    platform can't seal to it. A hybrid key that fails the ML-KEM check later is an AttestationError: the choice
-    never falls back to the other key."""
+    platform can't seal to it. Where the platform has ML-KEM, the chosen key, if hybrid, is checked when it is
+    loaded, and a failed check is an AttestationError: the choice never falls back to the other key. Without
+    ML-KEM, no key is checked: the ``hpke-pq`` key is ignored, and a hybrid ``hpke`` key gives None."""
     hybrid = hybrid_kem_supported()
     pq_key = verified.hpke_pq_public_key
     if pq_key is not None and hybrid:
