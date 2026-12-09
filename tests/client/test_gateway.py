@@ -9,6 +9,7 @@ import contextlib
 import json
 import threading
 import time
+import warnings
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import replace
 from datetime import timedelta
@@ -34,7 +35,6 @@ from tinfoil._gateway import (
     ReplicaTransport,
     _AsyncCatalogCache,
     _CatalogCache,
-    _PinnedModel,
     _Policy,
     _Replica,
     bearer_credential,
@@ -54,7 +54,7 @@ from tinfoil._types import TimeoutTypes, VerificationAttempt
 from tinfoil.verifier import EndorsedArtifacts, Pin, Policy, VerificationReport
 
 MODEL = "test-model"
-PINS = {MODEL: ModelPin("tinfoilsh/test")}
+PINS = {MODEL: ModelPin(project="tinfoil-inference/test")}
 INITIAL = "initial.example"
 SPEC_BODY = b'{"model":"test-model","messages":[{"role":"user","content":"hello"}]}'
 SPEC_SALT = "DpKycpNLBpMrAyjpNCVBx66rSpZVwsZJPz5Ty66bBy8"
@@ -63,8 +63,8 @@ SPEC_PREFIX = "ede1ce81b1779c5d9431ab8d3a073b06a8507da5cc3178ff385c13cef8ff02f6"
 Connect = Callable[[str], httpx.BaseTransport]
 
 
-def catalog(hosts: tuple[str, ...] = (INITIAL,), repo: str = "tinfoilsh/test") -> Catalog:
-    return {MODEL: CatalogEntry(repo, hosts)}
+def catalog(hosts: tuple[str, ...] = (INITIAL,), project: str = "tinfoil-inference/test") -> Catalog:
+    return {MODEL: CatalogEntry(project=project, hosts=hosts)}
 
 
 class FakeKeyed:
@@ -191,25 +191,98 @@ class TestCatalog:
             fetch_catalog("gateway.example")
 
 
+REPO_PIN_DEPRECATED = pytest.mark.filterwarnings("ignore:ModelPin.repo is deprecated:DeprecationWarning")
+"""Marks a test of the deprecated repository pins."""
+
+
 class TestPolicy:
     def test_rejects_invalid_options(self) -> None:
         invalid = Policy(artifacts=EndorsedArtifacts(freshness_keys=[]))
         with pytest.raises(ConfigurationError, match="freshness signing keys must not be empty"):
-            _Policy({"m": ModelPin("tinfoilsh/m", Policy())}, invalid)
+            _Policy({"m": ModelPin(project="tinfoil-inference/m", policy=Policy())}, invalid)
         with pytest.raises(ConfigurationError, match="freshness signing keys must not be empty"):
-            _Policy({"m": ModelPin("tinfoilsh/m", invalid)}, None)
+            _Policy({"m": ModelPin(project="tinfoil-inference/m", policy=invalid)}, None)
         with pytest.raises(ConfigurationError, match="policy must be a Policy value"):
-            _Policy({"m": ModelPin("tinfoilsh/m", "strict")}, None)  # type: ignore[arg-type]
+            _Policy({"m": ModelPin(project="tinfoil-inference/m", policy="strict")}, None)  # type: ignore[arg-type]
         with pytest.raises(ConfigurationError, match="must be a ModelPin value"):
-            _Policy({"m": "tinfoilsh/m"}, None)  # type: ignore[dict-item]
+            _Policy({"m": "tinfoil-inference/m"}, None)  # type: ignore[dict-item]
+        with pytest.raises(ConfigurationError, match='model pin " " must name a model'):
+            _Policy({" ": ModelPin(project="tinfoil-inference/m")}, None)
+        for outside in ("tinfoilsh/m", "acme/m", "tinfoil-inferencex/m", ""):
+            with pytest.raises(ConfigurationError, match="must belong to tinfoil-inference/"):
+                _Policy({"m": ModelPin(project=outside)}, None)
+        for malformed in ("tinfoil-inference/m@", "tinfoil-inference/m@sha256:bad", "tinfoil-inference/m/x"):
+            with pytest.raises(ConfigurationError, match='model "m"'):
+                _Policy({"m": ModelPin(project=malformed)}, None)
+        with pytest.raises(ConfigurationError, match='model pin "m" must name exactly one of project and repo'):
+            _Policy({"m": ModelPin()}, None)
+
+    @REPO_PIN_DEPRECATED
+    def test_rejects_invalid_repository_pins(self) -> None:
+        with pytest.raises(ConfigurationError, match='model pin "m" must name exactly one of project and repo'):
+            _Policy({"m": ModelPin("tinfoilsh/m", project="tinfoil-inference/m")}, None)
         with pytest.raises(ConfigurationError, match="must belong to tinfoilsh/"):
             _Policy({"m": ModelPin("acme/m")}, None)
         with pytest.raises(ConfigurationError, match="must belong to tinfoilsh/"):
-            _Policy({" ": ModelPin("tinfoilsh/m")}, None)
+            _Policy({"m": ModelPin("tinfoil-inference/m")}, None)
         with pytest.raises(ConfigurationError, match='model "m"'):
             _Policy({"m": ModelPin("tinfoilsh/m@")}, None)
 
+    def test_a_repository_pin_is_deprecated(self) -> None:
+        with pytest.warns(DeprecationWarning, match="ModelPin.repo is deprecated") as warned:
+            ModelPin("tinfoilsh/m")
+        assert warned[0].filename == __file__, "the warning names the caller's line"
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            ModelPin(project="tinfoil-inference/m")
+
     def test_resolve(self) -> None:
+        gateway_policy = Policy(freshness_max_age=timedelta(hours=2))
+        pin_policy = Policy(freshness_max_age=timedelta(hours=1))
+        policy = _Policy(
+            {
+                "pinned": ModelPin(project="tinfoil-inference/pinned@v1", policy=pin_policy),
+                "inherits": ModelPin(project="tinfoil-inference/inherits"),
+                "missing": ModelPin(project="tinfoil-inference/missing"),
+                "repository": ModelPin(project="tinfoil-inference/repository"),
+                "untrusted": ModelPin(project="tinfoil-inference/untrusted"),
+                "mismatch": ModelPin(project="tinfoil-inference/mismatch@sha256:" + "ab" * 32),
+            },
+            gateway_policy,
+        )
+        gateway_verifier = policy.pins["inherits"].verifier
+        assert gateway_verifier.freshness_max_age == timedelta(hours=2)
+        entries: Catalog = {
+            "pinned": CatalogEntry(project="tinfoil-inference/pinned", hosts=("a.example",)),
+            "inherits": CatalogEntry("tinfoilsh/inherits", ("b.example",), "tinfoil-inference/inherits"),
+            "unpinned": CatalogEntry("tinfoilsh/unpinned", ("c.example",)),
+            "repository": CatalogEntry("tinfoil-inference/repository", ("d.example",)),
+            "untrusted": CatalogEntry(project="acme/untrusted", hosts=("e.example",)),
+            "mismatch": CatalogEntry(project="tinfoil-inference/other", hosts=("f.example",)),
+        }
+        hosts, replica = policy.resolve("pinned", entries)
+        assert hosts == ("a.example",)
+        assert replica == _Replica("", "tinfoil-inference/pinned@v1", "pinned")
+        assert replica.pin() == Pin(project="tinfoil-inference/pinned@v1"), "the complete reference is pinned"
+        assert policy.verifier_for(replica).freshness_max_age == timedelta(hours=1), "a pin's policy replaces"
+        _, inherits = policy.resolve("inherits", entries)
+        assert inherits == _Replica("", "tinfoil-inference/inherits", "inherits")
+        assert inherits.pin() == Pin(project="tinfoil-inference/inherits"), "the entry's repository is not used"
+        assert policy.verifier_for(inherits) is gateway_verifier, "a pin without a policy inherits the gateway's"
+        with pytest.raises(ConfigurationError, match='model "unpinned" is not pinned'):
+            policy.resolve("unpinned", entries)
+        for model in ("missing", "repository", "untrusted"):
+            with pytest.raises(ConfigurationError, match=f'model "{model}" has no valid bare tinfoil-inference/'):
+                policy.resolve(model, entries)
+        with pytest.raises(
+            AttestationError,
+            match='model "mismatch": expected project "tinfoil-inference/mismatch", gateway offered '
+            '"tinfoil-inference/other"',
+        ):
+            policy.resolve("mismatch", entries)
+
+    @REPO_PIN_DEPRECATED
+    def test_resolve_repository_pins(self) -> None:
         gateway_policy = Policy(freshness_max_age=timedelta(hours=2))
         pin_policy = Policy(freshness_max_age=timedelta(hours=1))
         policy = _Policy(
@@ -218,39 +291,39 @@ class TestPolicy:
                 "inherits": ModelPin("tinfoilsh/inherits"),
                 "missing": ModelPin("tinfoilsh/missing"),
                 "untrusted": ModelPin("tinfoilsh/untrusted"),
+                "mismatch": ModelPin("tinfoilsh/pinned@v2"),
             },
             gateway_policy,
         )
         gateway_verifier = policy.pins["inherits"].verifier
-        assert gateway_verifier.freshness_max_age == timedelta(hours=2)
         entries: Catalog = {
-            "pinned": CatalogEntry("tinfoilsh/pinned", ("a.example",)),
+            "pinned": CatalogEntry("tinfoilsh/pinned", ("a.example",), "tinfoil-inference/pinned"),
             "inherits": CatalogEntry("tinfoilsh/inherits", ("b.example",)),
-            "unpinned": CatalogEntry("tinfoilsh/unpinned", ("c.example",)),
-            "mismatch": CatalogEntry("tinfoilsh/other", ("d.example",)),
             "untrusted": CatalogEntry("acme/x", ("e.example",)),
+            "mismatch": CatalogEntry("tinfoilsh/other", ("d.example",)),
         }
         hosts, replica = policy.resolve("pinned", entries)
         assert hosts == ("a.example",)
         assert replica == _Replica("", "tinfoilsh/pinned@v1", "pinned")
+        assert replica.pin() == Pin(repo="tinfoilsh/pinned@v1"), (
+            "a repository pin names the repository only, and the entry's project is not used: a registry project "
+            "of the same name has an unrelated owner"
+        )
         assert policy.verifier_for(replica).freshness_max_age == timedelta(hours=1), "a pin's policy replaces"
         _, inherits = policy.resolve("inherits", entries)
         assert inherits == _Replica("", "tinfoilsh/inherits", "inherits")
         assert policy.verifier_for(inherits) is gateway_verifier, "a pin without a policy inherits the gateway's"
-        with pytest.raises(ConfigurationError, match='model "unpinned" is not pinned'):
-            policy.resolve("unpinned", entries)
         with pytest.raises(ConfigurationError, match="no valid bare tinfoilsh/ repository"):
             policy.resolve("missing", entries)
         with pytest.raises(ConfigurationError, match="no valid bare"):
             policy.resolve("untrusted", entries)
-        policy.pins["mismatch"] = _PinnedModel("tinfoilsh/pinned@v2", gateway_verifier)
         with pytest.raises(
             AttestationError, match='expected repository "tinfoilsh/pinned", gateway offered "tinfoilsh/other"'
         ):
             policy.resolve("mismatch", entries)
 
     def test_an_unpinned_model_is_verified_against_its_catalog_project(self) -> None:
-        policy = _Policy({"pinned": ModelPin("tinfoilsh/pinned")}, None)
+        policy = _Policy({"pinned": ModelPin(project="tinfoil-inference/pinned@v1")}, None)
         hosts = ("a.example",)
         entries: Catalog = {
             "project": CatalogEntry("tinfoilsh/project", hosts, "tinfoil-inference/project"),
@@ -264,10 +337,7 @@ class TestPolicy:
         assert replica.pin() == Pin(project="tinfoil-inference/project")
         assert policy.verifier_for(replica) is policy.verifier
         _, replica = policy.resolve("pinned", entries)
-        assert replica.pin() == Pin(repo="tinfoilsh/pinned"), (
-            "a pin takes precedence, and names the repository only: a registry project of the same name has an "
-            "unrelated owner"
-        )
+        assert replica.pin() == Pin(project="tinfoil-inference/pinned@v1"), "a pin takes precedence"
         for model in ("repository", "elsewhere", "revision", "missing"):
             with pytest.raises(ConfigurationError, match=f'model "{model}" is not pinned and has no valid bare'):
                 policy.resolve(model, entries)
@@ -277,9 +347,9 @@ class TestPolicy:
             assert replica == _Replica("", "tinfoil-inference/project", "project")
 
     def test_pins_are_copied(self) -> None:
-        pins = {"m": ModelPin("tinfoilsh/m")}
+        pins = {"m": ModelPin(project="tinfoil-inference/m")}
         policy = _Policy(pins, None)
-        pins["later"] = ModelPin("tinfoilsh/later")
+        pins["later"] = ModelPin(project="tinfoil-inference/later")
         assert "later" not in policy.pins
 
 
@@ -1204,14 +1274,14 @@ class TestCatalogCache:
 
 def test_models_and_current_without_network(monkeypatch: pytest.MonkeyPatch) -> None:
     entries: Catalog = {
-        "pinned": CatalogEntry("tinfoilsh/pinned", ("a.example",)),
+        "pinned": CatalogEntry(project="tinfoil-inference/pinned", hosts=("a.example",)),
         "unpinned": CatalogEntry("tinfoilsh/unpinned", ("b.example",)),
         "project": CatalogEntry(project="tinfoil-inference/project", hosts=("c.example",)),
     }
     seal = GatewayTransport(
         base_url="https://gateway.example/",
         catalog=lambda: entries,
-        model_pins={"pinned": ModelPin("tinfoilsh/pinned@v1")},
+        model_pins={"pinned": ModelPin(project="tinfoil-inference/pinned@v1")},
         user_cache_secret="test-secret",
     )
     assert seal.models() == ["pinned", "project"]
@@ -1223,11 +1293,11 @@ def test_models_and_current_without_network(monkeypatch: pytest.MonkeyPatch) -> 
 def test_a_model_that_a_refresh_adds_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     """A model that a refreshed catalog adds is not served unless it is pinned, and no replica is contacted."""
     monkeypatch.setattr(_gateway, "CATALOG_REFRESH_INTERVAL", 0)
-    served: list[Catalog] = [{"pinned": CatalogEntry("tinfoilsh/pinned", ("a.example",))}]
+    served: list[Catalog] = [{"pinned": CatalogEntry(project="tinfoil-inference/pinned", hosts=("a.example",))}]
     monkeypatch.setattr(_gateway, "fetch_catalog_at", lambda *_, **__: served[0])
     seal = GatewayTransport(
         base_url="https://gateway.example/",
-        model_pins={"pinned": ModelPin("tinfoilsh/pinned")},
+        model_pins={"pinned": ModelPin(project="tinfoil-inference/pinned")},
         user_cache_secret="",
         _build=lambda _: pytest.fail("no replica is contacted for an unpinned model"),
     )

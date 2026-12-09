@@ -55,8 +55,8 @@ from tinfoil._types import DEFAULT_HTTP_TIMEOUT, EHBP
 from tinfoil.verifier import Policy, Verifier
 
 MODELS = b'{"object":"list","data":[]}'
-ENTRIES = {"m": CatalogEntry("tinfoilsh/m", ("a.example",))}
-PINS = {"m": ModelPin("tinfoilsh/m")}
+ENTRIES = {"m": CatalogEntry(project="tinfoil-inference/m", hosts=("a.example",))}
+PINS = {"m": ModelPin(project="tinfoil-inference/m")}
 
 
 def foreign(**options: Any) -> dict[str, Any]:

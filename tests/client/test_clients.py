@@ -70,8 +70,10 @@ from tinfoil.verifier._document.collateral.collateral import FORMAT_V2, FORMAT_V
 
 Handler = Callable[[httpx.Request], httpx.Response]
 ATTESTATION_PATH = "/.well-known/tinfoil-attestation"
-PINS = {"m": ModelPin("tinfoilsh/m")}
+PINS = {"m": ModelPin(project="tinfoil-inference/m")}
 """Pins the model that the gateway tests' catalogs list."""
+REPO_PIN_DEPRECATED = pytest.mark.filterwarnings("ignore:ModelPin.repo is deprecated:DeprecationWarning")
+"""Marks a test of the deprecated repository pins."""
 REJECT = b"reject:"
 """Begins the document that the router endpoint serves for a router whose verification fails."""
 
@@ -517,13 +519,15 @@ class TestGatewayClient:
             {"url": "https://gateway.example/v1/?x=1"},
             {"url": "https://gateway.example/v1/#f"},
             {"url": "/v1/"},
-            {"model_pins": {"m": ModelPin("acme/m")}},
-            {"model_pins": {"m": ModelPin("tinfoilsh/m@")}},
+            {"model_pins": {"m": ModelPin(project="acme/m")}},
+            {"model_pins": {"m": ModelPin(project="tinfoilsh/m")}},
+            {"model_pins": {"m": ModelPin(project="tinfoil-inference/m@")}},
+            {"model_pins": {"m": ModelPin()}},
             {"policy": bad_policy()},
             {"policy": "strict"},
-            {"model_pins": {"m": ModelPin("tinfoilsh/m", bad_policy())}},
-            {"model_pins": {"m": "tinfoilsh/m"}},
-            {"model_pins": {"m": ModelPin("tinfoilsh/m", Policy())}, "policy": bad_policy()},
+            {"model_pins": {"m": ModelPin(project="tinfoil-inference/m", policy=bad_policy())}},
+            {"model_pins": {"m": "tinfoil-inference/m"}},
+            {"model_pins": {"m": ModelPin(project="tinfoil-inference/m", policy=Policy())}, "policy": bad_policy()},
         ],
     )
     def test_rejects_invalid_options(self, network: Network, options: dict[str, object]) -> None:
@@ -548,7 +552,7 @@ class TestGatewayClient:
         with pytest.raises(NetworkError):
             GatewayHTTPClient(model_pins=PINS, url="https://gateway.example/")
         assert network.hosts() == ["gateway.example"]
-        network.handler = lambda _: response(200, b'{"m": {"repo": "tinfoilsh/m", "hosts": ["a.example"]}}')
+        network.handler = lambda _: response(200, b'{"m": {"project": "tinfoil-inference/m", "hosts": ["a.example"]}}')
         client = GatewayHTTPClient(model_pins=PINS, url="https://gateway.example")
         assert client.base_url == "https://gateway.example/"
         assert client.models() == ["m"]
@@ -576,7 +580,7 @@ class TestGatewayClient:
 
         def handler(request: httpx.Request) -> httpx.Response:
             if str(request.url) == root + "catalog":
-                return response(200, b'{"m": {"repo": "tinfoilsh/m", "hosts": ["replica.example"]}}')
+                return response(200, b'{"m": {"project": "tinfoil-inference/m", "hosts": ["replica.example"]}}')
             raise NetworkError("no replica in this test")
 
         network.handler = handler
@@ -606,13 +610,16 @@ class TestGatewayClient:
 
     def test_serves_pinned_models_without_network(self, network: Network) -> None:
         entries: Catalog = {
-            "pinned": CatalogEntry("tinfoilsh/pinned", ("a.example",)),
+            "pinned": CatalogEntry(project="tinfoil-inference/pinned", hosts=("a.example",)),
             "unpinned": CatalogEntry("tinfoilsh/unpinned", ("b.example",)),
             "project": CatalogEntry(project="tinfoil-inference/project", hosts=("c.example",)),
         }
         client = GatewayHTTPClient(
             catalog=lambda: entries,
-            model_pins={"pinned": ModelPin("tinfoilsh/pinned@v1"), "absent": ModelPin("tinfoilsh/absent")},
+            model_pins={
+                "pinned": ModelPin(project="tinfoil-inference/pinned@v1"),
+                "absent": ModelPin(project="tinfoil-inference/absent"),
+            },
             user_cache_secret="test-secret",
         )
         assert client.base_url == "https://inference-gateway.tinfoil.sh/"
@@ -629,14 +636,15 @@ class TestGatewayClient:
         client.close()
 
     def test_verifies_a_replica_through_the_gateway(self, network: Network) -> None:
-        entries: Catalog = {"m": CatalogEntry("tinfoilsh/m", ("replica.example",))}
+        entries: Catalog = {"m": CatalogEntry(project="tinfoil-inference/m", hosts=("replica.example",))}
         network.serve("replica.example")
         client = GatewayHTTPClient(
             model_pins=PINS, url="https://gateway.example/", catalog=lambda: entries, user_cache_secret="s"
         )
         verified = facts_of(client.ensure_verified("m"))
         assert verified.code_tag == "replica.example"
-        assert network.pins == [Pin(repo="tinfoilsh/m")], "a model pin names its repository only"
+        assert network.pins == [Pin(project="tinfoil-inference/m")], "a model pin names its project only"
+        assert [v.reference for v in client.replicas()] == ["tinfoil-inference/m"]
         fetched = network.requests[-1]
         assert fetched.url.host == "gateway.example", "attestation is fetched through the gateway"
         assert fetched.url.params["enclave"] == "replica.example"
@@ -645,6 +653,7 @@ class TestGatewayClient:
         with pytest.raises(ConfigurationError, match="closed"):
             client.models()
 
+    @REPO_PIN_DEPRECATED
     @pytest.mark.parametrize(
         ("collateral", "want"),
         [
@@ -664,7 +673,43 @@ class TestGatewayClient:
             return _REAL_VERIFY(Verifier(), document, nonce, pin)
 
         monkeypatch.setattr(Verifier, "verify_v3", verify)
-        entries: Catalog = {"m": CatalogEntry("tinfoilsh/m", ("replica.example",))}
+        entries: Catalog = {"m": CatalogEntry("tinfoilsh/m", ("replica.example",), "tinfoil-inference/m")}
+        network.serve("replica.example")
+        client = GatewayHTTPClient(
+            model_pins={"m": ModelPin("tinfoilsh/m")},
+            url="https://gateway.example/",
+            catalog=lambda: entries,
+            user_cache_secret="s",
+        )
+        with pytest.raises(AttestationError) as rejected:
+            client.http_client.post(client.base_url + "chat/completions", json={"model": "m"})
+        assert isinstance(rejected.value.__cause__, VerificationError)
+        assert rejected.value.__cause__.layer == LAYER_PROVENANCE
+        assert re.search(want, str(rejected.value.__cause__)), rejected.value.__cause__
+        assert set(network.pins) == {Pin(repo="tinfoilsh/m")}, "every attempt pins the repository only"
+        assert not any(r.url.path.endswith("/chat/completions") for r in network.requests), "the body is not sent"
+        client.close()
+
+    @pytest.mark.parametrize(
+        ("collateral", "want"),
+        [
+            # A GitHub repository named like the pinned project has an unrelated owner.
+            (FORMAT_V2, "only a registry project is pinned"),
+            # The pinned project's own collateral satisfies the pin and reaches its config, which this document
+            # lacks.
+            (FORMAT_V3, "no 'tinfoil-config' reference-values entry"),
+        ],
+    )
+    def test_a_project_pin_is_verified_against_its_project_only(
+        self, network: Network, monkeypatch: pytest.MonkeyPatch, collateral: str, want: str
+    ) -> None:
+        def verify(self: Verifier, doc: bytes, nonce: bytes, pin: Pin) -> VerificationReport:
+            network.pins.append(pin)
+            _, document = document_builder.build(nonce, collateral_format=collateral, collateral_entries=[])
+            return _REAL_VERIFY(Verifier(), document, nonce, pin)
+
+        monkeypatch.setattr(Verifier, "verify_v3", verify)
+        entries: Catalog = {"m": CatalogEntry("tinfoil-inference/m", ("replica.example",), "tinfoil-inference/m")}
         network.serve("replica.example")
         client = GatewayHTTPClient(
             model_pins=PINS, url="https://gateway.example/", catalog=lambda: entries, user_cache_secret="s"
@@ -674,8 +719,132 @@ class TestGatewayClient:
         assert isinstance(rejected.value.__cause__, VerificationError)
         assert rejected.value.__cause__.layer == LAYER_PROVENANCE
         assert re.search(want, str(rejected.value.__cause__)), rejected.value.__cause__
-        assert set(network.pins) == {Pin(repo="tinfoilsh/m")}, "every attempt pins the repository only"
+        assert set(network.pins) == {Pin(project="tinfoil-inference/m")}, "every attempt pins the project only"
         assert not any(r.url.path.endswith("/chat/completions") for r in network.requests), "the body is not sent"
+        client.close()
+
+    def test_a_project_pin_is_verified_against_its_complete_reference(
+        self, network: Network, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The verifier receives the pinned revision and digest; one that the replica's config doesn't match fails
+        verification, and the request body is not sent."""
+        pinned = "tinfoil-inference/m@v1@sha256:" + "ab" * 32
+        served = {"replica.example": pinned}
+
+        def verify(self: Verifier, doc: bytes, nonce: bytes, pin: Pin) -> VerificationReport:
+            if pin.project != served[doc.decode()]:
+                network.pins.append(pin)
+                raise VerificationError(LAYER_PROVENANCE, "config revision or digest differs from the pin")
+            return network.verify(doc, nonce, pin)
+
+        monkeypatch.setattr(Verifier, "verify_v3", verify)
+        entries: Catalog = {"m": CatalogEntry(project="tinfoil-inference/m", hosts=("replica.example",))}
+        network.serve("replica.example")
+        policy = Policy(freshness_max_age=timedelta(hours=1))
+        client = GatewayHTTPClient(
+            model_pins={"m": ModelPin(project=pinned, policy=policy)},
+            url="https://gateway.example/",
+            catalog=lambda: entries,
+            user_cache_secret="s",
+        )
+        client.ensure_verified("m")
+        assert network.pins == [Pin(project=pinned)], "the complete reference is pinned"
+        [replica] = client.replicas()
+        assert replica.reference == pinned
+        client.close()
+
+        network.pins, network.requests = [], []
+        served["replica.example"] = "tinfoil-inference/m@v2@sha256:" + "cd" * 32
+        client = GatewayHTTPClient(
+            model_pins={"m": ModelPin(project=pinned)},
+            url="https://gateway.example/",
+            catalog=lambda: entries,
+            user_cache_secret="s",
+        )
+        with pytest.raises(AttestationError, match="differs from the pin"):
+            client.http_client.post(client.base_url + "chat/completions", json={"model": "m"})
+        assert set(network.pins) == {Pin(project=pinned)}
+        assert not any(r.url.path.endswith("/chat/completions") for r in network.requests), "the body is not sent"
+        client.close()
+
+    def test_a_project_pin_whose_entry_names_only_a_repository_contacts_nothing(self, network: Network) -> None:
+        entries: Catalog = {"m": CatalogEntry("tinfoilsh/m", ("replica.example",))}
+        network.serve("replica.example")
+        client = GatewayHTTPClient(
+            model_pins=PINS, url="https://gateway.example/", catalog=lambda: entries, user_cache_secret="s"
+        )
+        assert client.models() == []
+        with pytest.raises(ConfigurationError, match='model "m" has no valid bare tinfoil-inference/ project'):
+            client.http_client.post(client.base_url + "chat/completions", json={"model": "m"})
+        with pytest.raises(ConfigurationError, match='model "m" has no valid bare tinfoil-inference/ project'):
+            client.ensure_verified("m")
+        assert network.requests == [], "no replica is contacted"
+        assert client.replicas() == []
+        client.close()
+
+    def test_a_catalog_project_that_differs_from_the_pin_uses_no_cached_replica(self, network: Network) -> None:
+        entries: Catalog = {"m": CatalogEntry(project="tinfoil-inference/m", hosts=("replica.example",))}
+        network.serve("replica.example")
+        client = GatewayHTTPClient(
+            model_pins=PINS, url="https://gateway.example/", catalog=lambda: entries, user_cache_secret="s"
+        )
+        network.handler = network.ehbp.handle
+        client.http_client.post(client.base_url + "chat/completions", json={"model": "m"})
+        assert [v.host for v in client.replicas()] == ["replica.example"], "the replica is cached"
+        entries = {"m": CatalogEntry(project="tinfoil-inference/other", hosts=("replica.example",))}
+        network.requests = []
+        want = 'model "m": expected project "tinfoil-inference/m", gateway offered "tinfoil-inference/other"'
+        with pytest.raises(AttestationError, match=want):
+            client.http_client.post(client.base_url + "chat/completions", json={"model": "m"})
+        with pytest.raises(AttestationError, match=want):
+            client.ensure_verified("m")
+        assert network.requests == [], "no evidence is fetched and no body is sent"
+        client.close()
+
+    def test_a_project_pin_and_an_unpinned_model_of_one_project_are_verified_independently(
+        self, network: Network
+    ) -> None:
+        entries: Catalog = {
+            "pinned": CatalogEntry(project="tinfoil-inference/m", hosts=("replica.example",)),
+            "unpinned": CatalogEntry(project="tinfoil-inference/m", hosts=("replica.example",)),
+        }
+        network.serve("replica.example")
+        client = GatewayHTTPClient(
+            model_pins={
+                "pinned": ModelPin(project="tinfoil-inference/m", policy=Policy(freshness_max_age=timedelta(hours=1)))
+            },
+            url="https://gateway.example/",
+            catalog=lambda: entries,
+            user_cache_secret="s",
+        )
+        client.ensure_verified("pinned")
+        client.ensure_verified("unpinned")
+        assert network.pins == [Pin(project="tinfoil-inference/m")] * 2, "each is verified on its own"
+        assert sorted((v.host, v.reference, v.pinned_model) for v in client.replicas()) == [
+            ("replica.example", "tinfoil-inference/m", "pinned"),
+            ("replica.example", "tinfoil-inference/m", "unpinned"),
+        ]
+        client.close()
+
+    @REPO_PIN_DEPRECATED
+    def test_a_repository_pin_still_serves_its_model(self, network: Network) -> None:
+        entries: Catalog = {"m": CatalogEntry("tinfoilsh/m", ("replica.example",), "tinfoil-inference/m")}
+        network.serve("replica.example")
+        client = GatewayHTTPClient(
+            model_pins={"m": ModelPin("tinfoilsh/m")},
+            url="https://gateway.example/",
+            catalog=lambda: entries,
+            user_cache_secret="s",
+        )
+        network.handler = network.ehbp.handle
+        client.http_client.post(client.base_url + "chat/completions", json={"model": "m"})
+        assert network.pins == [Pin(repo="tinfoilsh/m")], "the entry's project is not used"
+        assert [v.reference for v in client.replicas()] == ["tinfoilsh/m"]
+        entries = {"m": CatalogEntry("tinfoilsh/other", ("replica.example",))}
+        network.requests = []
+        with pytest.raises(AttestationError, match='expected repository "tinfoilsh/m", gateway offered'):
+            client.http_client.post(client.base_url + "chat/completions", json={"model": "m"})
+        assert network.requests == [], "no evidence is fetched and no body is sent"
         client.close()
 
     def test_verifies_an_unpinned_model_against_its_catalog_project(self, network: Network) -> None:
@@ -688,7 +857,7 @@ class TestGatewayClient:
         client.close()
 
     def test_failed_refresh_discards_the_replicas_verification(self, network: Network) -> None:
-        entries: Catalog = {"m": CatalogEntry("tinfoilsh/m", ("replica.example",))}
+        entries: Catalog = {"m": CatalogEntry(project="tinfoil-inference/m", hosts=("replica.example",))}
         first = network.serve("replica.example", deadline=datetime.now(UTC) + timedelta(seconds=0.2))
         client = GatewayHTTPClient(
             model_pins=PINS, url="https://gateway.example/", catalog=lambda: entries, user_cache_secret="s"
@@ -763,7 +932,7 @@ async def test_async_clients(network: Network) -> None:
     assert router.enclave == "router.example"
     await router.close()
 
-    entries: Catalog = {"m": CatalogEntry("tinfoilsh/m", ("replica.example",))}
+    entries: Catalog = {"m": CatalogEntry(project="tinfoil-inference/m", hosts=("replica.example",))}
     network.serve("replica.example")
     entries = {**entries, "unpinned": CatalogEntry("tinfoilsh/unpinned", ("unpinned.example",))}
     requests = len(network.requests)
@@ -982,7 +1151,7 @@ class TestVerificationReports:
         client.close()
 
     def test_a_gateway_keeps_each_replicas_last_attempt(self, network: Network) -> None:
-        entries: Catalog = {"m": CatalogEntry("tinfoilsh/m", ("a.example", "b.example"))}
+        entries: Catalog = {"m": CatalogEntry(project="tinfoil-inference/m", hosts=("a.example", "b.example"))}
         network.documents["a.example"] = NetworkError("a.example is down")
         network.documents["b.example"] = NetworkError("b.example is down")
         attempts = Attempts()
@@ -1123,7 +1292,7 @@ async def test_async_clients_report_every_attempt(network: Network, monkeypatch:
     assert last_facts(router) is chosen
     await router.close()
 
-    entries: Catalog = {"m": CatalogEntry("tinfoilsh/m", ("replica.example",))}
+    entries: Catalog = {"m": CatalogEntry(project="tinfoil-inference/m", hosts=("replica.example",))}
     network.serve("replica.example")
     replicas = Attempts()
     gateway = await AsyncGatewayHTTPClient.create(
@@ -1178,7 +1347,10 @@ class TestGatewayReverify:
     HOSTS = ("a.example", "b.example")
 
     def gateway(self, network: Network) -> tuple[GatewayHTTPClient, list[str]]:
-        entries: Catalog = {"m": CatalogEntry("tinfoilsh/m", self.HOSTS), "other": CatalogEntry("tinfoilsh/o", ("o",))}
+        entries: Catalog = {
+            "m": CatalogEntry(project="tinfoil-inference/m", hosts=self.HOSTS),
+            "other": CatalogEntry("tinfoilsh/o", ("o",)),
+        }
         order = list(rank(self.HOSTS, "m", ""))
         for host in order:
             network.serve(host, tag=f"{host}#1")
@@ -1244,7 +1416,7 @@ class TestGatewayReverify:
         client.close()
 
     def test_a_replicas_current_verification_expires(self, network: Network) -> None:
-        entries: Catalog = {"m": CatalogEntry("tinfoilsh/m", ("replica.example",))}
+        entries: Catalog = {"m": CatalogEntry(project="tinfoil-inference/m", hosts=("replica.example",))}
         first = network.serve("replica.example", deadline=datetime.now(UTC) + timedelta(seconds=0.1))
         client = GatewayHTTPClient(
             model_pins=PINS, url="https://gateway.example/", catalog=lambda: entries, user_cache_secret="s"
@@ -1262,7 +1434,7 @@ class TestGatewayReverify:
 @pytest.mark.asyncio
 async def test_async_gateway_reverify(network: Network) -> None:
     hosts = ("a.example", "b.example")
-    entries: Catalog = {"m": CatalogEntry("tinfoilsh/m", hosts)}
+    entries: Catalog = {"m": CatalogEntry(project="tinfoil-inference/m", hosts=hosts)}
     order = list(rank(hosts, "m", ""))
     for host in order:
         network.serve(host, tag=f"{host}#1")
@@ -1365,7 +1537,7 @@ class TestReportHost:
         client.close()
 
     def test_a_gateways_reports_name_each_replica(self, network: Network) -> None:
-        entries: Catalog = {"m": CatalogEntry("tinfoilsh/m", ("a.example", "b.example"))}
+        entries: Catalog = {"m": CatalogEntry(project="tinfoil-inference/m", hosts=("a.example", "b.example"))}
         order = list(rank(("a.example", "b.example"), "m", ""))
         network.documents[order[0]] = AttestationError("document fails verification")
         network.serve(order[1])
@@ -1406,7 +1578,7 @@ async def test_async_gateway_joins_its_endpoints_under_its_url(network: Network)
 
     def handler(request: httpx.Request) -> httpx.Response:
         if str(request.url) == root + "catalog":
-            return response(200, b'{"m": {"repo": "tinfoilsh/m", "hosts": ["replica.example"]}}')
+            return response(200, b'{"m": {"project": "tinfoil-inference/m", "hosts": ["replica.example"]}}')
         raise NetworkError("no replica in this test")
 
     network.handler = handler

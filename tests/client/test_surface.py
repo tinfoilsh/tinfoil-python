@@ -203,7 +203,7 @@ async def consume() -> None:
     http_client: AttestedHTTPClient = EnclaveHTTPClient("enclave.example", trust, transport=EHBP(), timeout=5.0)
     enclave = OpenAIClient(http_client, api_path="/openai/v1", **options)
     router = OpenAIClient(RouterHTTPClient(user_cache_secret="s"), api_key="k", organization="o", project="p")
-    gateway_http = GatewayHTTPClient(model_pins={{"m": ModelPin("tinfoilsh/m")}}, url="https://gateway.example/v1/")
+    gateway_http = GatewayHTTPClient(model_pins={{"m": ModelPin(project="tinfoil-inference/m")}}, url="https://gateway.example/v1/")
     gateway = OpenAIClient(gateway_http, api_key="k", max_retries=1)
     drop_in: Client = create_client(**options)
     again: Client = drop_in.with_options(**overrides).copy(max_retries=2, set_default_query={{"v": 1}})
