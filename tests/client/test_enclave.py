@@ -30,6 +30,7 @@ from tinfoil._errors import (
     network_error,
 )
 from tinfoil.verifier import (
+    KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
     KEY_SPKI_FP_SHA256_V1_FORMAT,
     KEY_X25519_HPKE_V1_FORMAT,
     ConfigAuthorizer,
@@ -354,6 +355,16 @@ def test_verification_without_a_deadline_is_rejected() -> None:
     [
         ([("tls", KEY_SPKI_FP_SHA256_V1_FORMAT, "fp")], None, None),
         ([("tls", KEY_SPKI_FP_SHA256_V1_FORMAT, "fp"), ("hpke", KEY_X25519_HPKE_V1_FORMAT, "hk")], "hk", None),
+        (
+            [("tls", KEY_SPKI_FP_SHA256_V1_FORMAT, "fp"), ("hpke", KEY_MLKEM768_X25519_HPKE_V1_FORMAT, "hk")],
+            "hk",
+            None,
+        ),
+        (
+            [("tls", KEY_SPKI_FP_SHA256_V1_FORMAT, "fp"), ("x", "unexpected", "ab"), ("hpke", "x", "hk")],
+            None,
+            '"hpke" has format "x"',
+        ),
         ([("hpke", KEY_X25519_HPKE_V1_FORMAT, "hk")], None, 'endorses no "tls" key'),
         ([("tls", "unexpected", "fp")], None, '"tls" has format "unexpected"'),
         (

@@ -8,10 +8,8 @@ from typing import Any, Final, Literal, TypeAlias
 
 from tinfoil._sdkinfo import UNKNOWN_VERSION
 from tinfoil.verifier._document.document import (
-    CRYPTO_MATERIAL_ID_HPKE,
     CRYPTO_MATERIAL_ID_TLS,
     KEY_SPKI_FP_SHA256_V1_FORMAT,
-    KEY_X25519_HPKE_V1_FORMAT,
     CryptoMaterialItem,
 )
 from tinfoil.verifier._errors import LAYER_ENVELOPE, LAYER_POLICY, LAYER_PROVENANCE, LAYER_QUOTE, Layer
@@ -25,6 +23,7 @@ from tinfoil.verifier._verification import (
     code_measurement_dict,
     config_dict,
     crypto_material_data,
+    hpke_key_item,
     json_text,
     measurement_dict,
     time_str,
@@ -85,8 +84,9 @@ class MeasuredFacts:
     ``VerifiedFacts.tls_public_key_fp`` returns it, or None when it endorses none. Only the policy step binds it to
     the enclave, so in a rejected report it is unverified."""
     hpke_public_key_fp: str | None = None
-    """The lowercase-hex SHA-256 of the bytes of the HPKE public key that the document endorses, never the key
-    itself, or None when it endorses none. It is unverified in a rejected report, as ``tls_public_key_fp`` is."""
+    """The lowercase-hex SHA-256 of the bytes of the HPKE public key that the document endorses, in either HPKE key
+    format, never the key itself, or None when it endorses none. It is unverified in a rejected report, as
+    ``tls_public_key_fp`` is."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -223,10 +223,10 @@ def hpke_public_key_fp(key: str) -> str | None:
 
 def measured_keys(items: tuple[CryptoMaterialItem, ...]) -> MeasuredFacts:
     """The key fingerprints that ``items`` endorse, unverified."""
-    hpke = crypto_material_data(items, CRYPTO_MATERIAL_ID_HPKE, KEY_X25519_HPKE_V1_FORMAT)
+    hpke = hpke_key_item(items)
     return MeasuredFacts(
         tls_public_key_fp=crypto_material_data(items, CRYPTO_MATERIAL_ID_TLS, KEY_SPKI_FP_SHA256_V1_FORMAT),
-        hpke_public_key_fp=None if hpke is None else hpke_public_key_fp(hpke),
+        hpke_public_key_fp=None if hpke is None else hpke_public_key_fp(hpke.data),
     )
 
 

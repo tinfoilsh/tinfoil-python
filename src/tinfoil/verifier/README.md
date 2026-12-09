@@ -68,7 +68,11 @@ that served the document; the caller must bind its traffic to them:
   this SPKI fingerprint (see "Pinning the TLS connection" below). A connection whose leaf
   certificate carries another key is not the attested enclave.
 - `verified.hpke_public_key`: encrypt request bodies to this key when the
-  transport uses HPKE.
+  transport uses HPKE, with the KEM that `verified.hpke_public_key_format`
+  names: DHKEM(X25519, HKDF-SHA256) for `KEY_X25519_HPKE_V1_FORMAT`, and
+  MLKEM768-X25519 for `KEY_MLKEM768_X25519_HPKE_V1_FORMAT`. The verifier
+  checks only the key's size; check a hybrid key's ML-KEM-768 part with the
+  encapsulation key check of FIPS 203 Section 7.2 before sealing to it.
 - `verified.freshness_expires_at`: stop using the result at this instant
   and verify a fresh document. It is the earliest approval/freshness deadline
   or current CPU collateral expiry, including when every reference is embedded.

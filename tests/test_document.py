@@ -607,3 +607,35 @@ def test_attested_key_envelope_vectors() -> None:
         parsed = doc.parse(builder.encode(raw), nonce)
         assert vector["item"]["format"] == doc.KEY_SPKI_V1_FORMAT
         assert parsed.crypto_material_items() == (doc.CryptoMaterialItem(**vector["item"]),), vector["algorithm"]
+
+
+@pytest.mark.parametrize(
+    ("key_format", "size", "accepted"),
+    [
+        (doc.KEY_X25519_HPKE_V1_FORMAT, 32, True),
+        (doc.KEY_X25519_HPKE_V1_FORMAT, 33, False),
+        (doc.KEY_X25519_HPKE_V1_FORMAT, 1216, False),
+        (doc.KEY_MLKEM768_X25519_HPKE_V1_FORMAT, 1216, True),
+        (doc.KEY_MLKEM768_X25519_HPKE_V1_FORMAT, 1215, False),
+        (doc.KEY_MLKEM768_X25519_HPKE_V1_FORMAT, 1217, False),
+        (doc.KEY_MLKEM768_X25519_HPKE_V1_FORMAT, 32, False),
+        ("https://example.com/key/v9", 1215, True),
+    ],
+)
+def test_known_hpke_key_formats_have_an_exact_size(key_format: str, size: int, accepted: bool) -> None:
+    """A known key format's data is checked for its exact size: 32 bytes for X25519 and 1216 for
+    MLKEM768-X25519. Any other format keeps the generic rules. The ML-KEM key check is left to the consumer that
+    seals to the key, so any 1216 bytes pass."""
+    nonce = builder.test_nonce()
+    items = [{"id": doc.CRYPTO_MATERIAL_ID_HPKE, "format": key_format, "data": "ff" * size}]
+    _, doc_bytes = builder.build(nonce, crypto_items=items)
+    if accepted:
+        item = doc.parse(doc_bytes, nonce).crypto_material_item(doc.CRYPTO_MATERIAL_ID_HPKE)
+        assert item == doc.CryptoMaterialItem(doc.CRYPTO_MATERIAL_ID_HPKE, key_format, "ff" * size)
+        return
+    with pytest.raises(doc.DocumentError, match=f"crypto_material item 'hpke' data must be {_want(key_format)} bytes"):
+        doc.parse(doc_bytes, nonce)
+
+
+def _want(key_format: str) -> int:
+    return 1216 if key_format == doc.KEY_MLKEM768_X25519_HPKE_V1_FORMAT else 32

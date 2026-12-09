@@ -9,18 +9,22 @@ from collections.abc import AsyncIterator
 import httpx
 import pytest
 from ehbp import EHBPError
-from ehbp.protocol import ENCAPSULATED_KEY_HEADER
+from ehbp.protocol import ENCAPSULATED_KEY_HEADER, KEM_MLKEM768_X25519, KEM_X25519_HKDF_SHA256
 
-from tests.client.helpers import EHBPServer
+from tests.client.helpers import EHBPServer, requires_mlkem
 from tinfoil._ehbp import (
     EHBP_TUNNEL,
+    NO_HYBRID_KEM,
     AsyncSealingTransport,
+    AsyncUnsupportedKEMTransport,
     SealingTransport,
+    UnsupportedKEMTransport,
     check_ehbp,
     server_identity,
 )
 from tinfoil._errors import AttestationError, ConfigurationError
 from tinfoil._keys import PeerLacksKeyError
+from tinfoil.verifier import KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT
 
 
 @pytest.fixture
@@ -29,7 +33,7 @@ def server() -> EHBPServer:
 
 
 def sealing(server: EHBPServer) -> SealingTransport:
-    return SealingTransport(server_identity(server.public_key_hex), inner=server.transport)
+    return SealingTransport(server_identity(server.public_key_hex, KEY_X25519_HPKE_V1_FORMAT), inner=server.transport)
 
 
 def test_bodies_are_sealed_and_responses_opened(server: EHBPServer) -> None:
@@ -72,7 +76,7 @@ def test_key_config_mismatch_is_the_peer_lacking_the_key(server: EHBPServer) -> 
 def test_plaintext_error_responses_pass_through(server: EHBPServer) -> None:
     """An intermediary may reject a request before it reaches the enclave."""
     inner = httpx.MockTransport(lambda _: httpx.Response(429, content=b"slow down"))
-    transport = SealingTransport(server_identity(server.public_key_hex), inner=inner)
+    transport = SealingTransport(server_identity(server.public_key_hex, KEY_X25519_HPKE_V1_FORMAT), inner=inner)
     with httpx.Client(transport=transport) as client:
         response = client.post("https://enclave.example/v1", content=b"x")
     assert response.status_code == 429
@@ -81,7 +85,7 @@ def test_plaintext_error_responses_pass_through(server: EHBPServer) -> None:
 
 def test_success_without_a_nonce_fails_closed(server: EHBPServer) -> None:
     inner = httpx.MockTransport(lambda _: httpx.Response(200, content=b"plaintext"))
-    transport = SealingTransport(server_identity(server.public_key_hex), inner=inner)
+    transport = SealingTransport(server_identity(server.public_key_hex, KEY_X25519_HPKE_V1_FORMAT), inner=inner)
     with httpx.Client(transport=transport) as client, pytest.raises(AttestationError, match="MISSING_RESPONSE_NONCE"):
         client.post("https://enclave.example/v1", content=b"x")
 
@@ -110,7 +114,9 @@ def test_a_chunk_that_does_not_open_fails_the_read_as_an_attestation_error(serve
 async def test_async_chunk_that_does_not_open_fails_the_read_as_an_attestation_error(server: EHBPServer) -> None:
     server.reply = lambda _, body: (200, b"data: one\n\ndata: two\n\n")
     server.corrupt_chunk = 2
-    transport = AsyncSealingTransport(server_identity(server.public_key_hex), inner=server.transport)
+    transport = AsyncSealingTransport(
+        server_identity(server.public_key_hex, KEY_X25519_HPKE_V1_FORMAT), inner=server.transport
+    )
     delivered: list[bytes] = []
     async with (
         httpx.AsyncClient(transport=transport) as client,
@@ -129,7 +135,7 @@ async def collect(chunks: AsyncIterator[bytes], into: list[bytes]) -> None:
 
 def test_server_identity_rejects_a_malformed_key() -> None:
     with pytest.raises(AttestationError, match="HPKE public key"):
-        server_identity("zz")
+        server_identity("zz", KEY_X25519_HPKE_V1_FORMAT)
 
 
 def test_check_ehbp_refuses_upgrades_and_tunnels() -> None:
@@ -144,7 +150,9 @@ def test_check_ehbp_refuses_upgrades_and_tunnels() -> None:
 
 @pytest.mark.asyncio
 async def test_async_sealing_transport(server: EHBPServer) -> None:
-    transport = AsyncSealingTransport(server_identity(server.public_key_hex), inner=server.transport)
+    transport = AsyncSealingTransport(
+        server_identity(server.public_key_hex, KEY_X25519_HPKE_V1_FORMAT), inner=server.transport
+    )
     body = b'{"a":1}' * 3000
     async with httpx.AsyncClient(transport=transport) as client:
         response = await client.post("https://enclave.example/v1", content=body)
@@ -153,3 +161,72 @@ async def test_async_sealing_transport(server: EHBPServer) -> None:
         server.rotated = True
         with pytest.raises(PeerLacksKeyError):
             await client.post("https://enclave.example/v1", content=b"x")
+
+
+def invalid_mlkem_key(server: EHBPServer) -> str:
+    """``server``'s hybrid key with its last ML-KEM-768 coefficient set to 4095, at or above q = 3329, which the
+    encapsulation key check of FIPS 203 Section 7.2 rejects."""
+    raw = bytearray(bytes.fromhex(server.public_key_hex))
+    raw[1150] |= 0xF0
+    raw[1151] = 0xFF
+    return raw.hex()
+
+
+@pytest.mark.parametrize(
+    ("hybrid", "key_format", "kem_id", "enc_size"),
+    [
+        pytest.param(False, KEY_X25519_HPKE_V1_FORMAT, KEM_X25519_HKDF_SHA256, 32, id="x25519"),
+        pytest.param(
+            True,
+            KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+            KEM_MLKEM768_X25519,
+            1120,
+            id="mlkem768-x25519",
+            marks=requires_mlkem,
+        ),
+    ],
+)
+def test_bodies_are_sealed_with_the_kem_that_the_format_names(
+    hybrid: bool, key_format: str, kem_id: int, enc_size: int
+) -> None:
+    server = EHBPServer(hybrid=hybrid)
+    identity = server_identity(server.public_key_hex, key_format)
+    assert identity.marshal_public_config()[1:3] == kem_id.to_bytes(2, "big")
+    with httpx.Client(transport=SealingTransport(identity, inner=server.transport)) as client:
+        response = client.post("https://enclave.example/v1", content=b"hello")
+    assert response.content == b"echo:hello", "the server opened the body with its own KEM and the response opened"
+    assert [len(enc) for enc in server.encapsulated_keys] == [enc_size]
+
+
+@requires_mlkem
+def test_a_key_that_does_not_match_its_format_is_an_attestation_error() -> None:
+    x25519_key = EHBPServer().public_key_hex
+    hybrid_key = EHBPServer(hybrid=True).public_key_hex
+    with pytest.raises(AttestationError, match="does not match its format"):
+        server_identity(x25519_key, KEY_MLKEM768_X25519_HPKE_V1_FORMAT)
+    with pytest.raises(AttestationError, match="does not match its format"):
+        server_identity(hybrid_key, KEY_X25519_HPKE_V1_FORMAT)
+    with pytest.raises(AttestationError, match="names no supported KEM"):
+        server_identity(x25519_key, "https://example.com/key/v9")
+
+
+@requires_mlkem
+def test_a_hybrid_key_that_fails_the_mlkem_check_is_an_attestation_error() -> None:
+    with pytest.raises(AttestationError, match="HPKE public key"):
+        server_identity(invalid_mlkem_key(EHBPServer(hybrid=True)), KEY_MLKEM768_X25519_HPKE_V1_FORMAT)
+
+
+def test_unsupported_kem_transport_refuses_every_request() -> None:
+    with (
+        httpx.Client(transport=UnsupportedKEMTransport()) as client,
+        pytest.raises(ConfigurationError, match="lacks ML-KEM"),
+    ):
+        client.post("https://enclave.example/v1", content=b"x")
+
+
+@pytest.mark.asyncio
+async def test_async_unsupported_kem_transport_refuses_every_request() -> None:
+    async with httpx.AsyncClient(transport=AsyncUnsupportedKEMTransport()) as async_client:
+        with pytest.raises(ConfigurationError) as err:
+            await async_client.get("https://enclave.example/v1/models")
+    assert str(err.value) == NO_HYBRID_KEM

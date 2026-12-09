@@ -162,6 +162,12 @@ Before Python 3.15, the `ssl` module has no setting for key exchange groups, so 
 
 These settings belong to the TLS context of the pinned connections alone: the client changes no process-wide default, and an OpenSSL configuration that allows an older TLS version doesn't weaken them. The client's other connections, such as the attestation fetch, router discovery, relays, the gateway catalog and EHBP requests, keep the default TLS settings of `httpx`.
 
+## EHBP key exchange
+
+The enclave's attestation document endorses its HPKE key in one of two formats, and the format names the key exchange that EHBP seals bodies with: X25519 (DHKEM(X25519, HKDF-SHA256)), or MLKEM768-X25519 (X-Wing), a hybrid post-quantum key exchange that stays secure as long as either ML-KEM-768 or X25519 is unbroken. The client seals to the attested key with that key exchange, and never consults the enclave's own key discovery. A document whose `hpke` key is in any other format is an `AttestationError`, and so is a hybrid key that fails the ML-KEM encapsulation key check, where the client can use ML-KEM (see below). `VerifiedFacts.hpke_public_key` is the key in either format, and `hpke_public_key_format` names its format.
+
+MLKEM768-X25519 needs ML-KEM from the OpenSSL that the `cryptography` package uses, which is OpenSSL 3.5 or later. The wheels of `cryptography` on PyPI bundle a recent OpenSSL, so that they always have it; a `cryptography` built against an older system OpenSSL, as some Linux distributions package it, doesn't. With such a build, a client still verifies an enclave whose key is hybrid, and the TLS transport works, but an EHBP request to it is a `ConfigurationError` that is raised before anything is sent, and the enclave isn't verified again.
+
 ## Reaching only your own origin
 
 By default, a client fetches attestation documents directly from enclaves, and the router client fetches each candidate router, together with that router's attestation document, from `https://atc.tinfoil.sh/router-attestation`. A client that may reach only one origin, such as one behind a strict content security policy, or one that should not reveal its IP address to enclaves, fetches them through relays on that origin instead, beside an EHBP proxy for the requests themselves:

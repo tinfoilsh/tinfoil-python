@@ -16,6 +16,9 @@ import pytest
 from tests import document_builder
 from tests import verifier_fixtures as vf
 from tinfoil.verifier import (
+    CRYPTO_MATERIAL_ID_HPKE,
+    KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+    KEY_X25519_HPKE_V1_FORMAT,
     LAYER_ENVELOPE,
     LAYER_POLICY,
     LAYER_PROVENANCE,
@@ -31,6 +34,7 @@ from tinfoil.verifier import (
     ArtifactVerification,
     ConfigVerification,
     CPUEvidence,
+    CryptoMaterialItem,
     ExpectedFacts,
     ExpectedSEVSNP,
     MeasuredFacts,
@@ -40,6 +44,7 @@ from tinfoil.verifier import (
     VerificationError,
     VerificationMetadata,
     VerificationReport,
+    VerifiedFacts,
     Verifier,
 )
 from tinfoil.verifier._config import EndorsementResult
@@ -258,3 +263,28 @@ def test_a_verification_error_keeps_its_report_through_pickling_and_copying() ->
         assert isinstance(clone, VerificationError)
         assert clone.report == err.report
         assert (clone.layer, clone.message) == (err.layer, err.message)
+
+
+@pytest.mark.parametrize(
+    ("key_format", "size"),
+    [(KEY_X25519_HPKE_V1_FORMAT, 32), (KEY_MLKEM768_X25519_HPKE_V1_FORMAT, 1216)],
+    ids=["x25519", "mlkem768-x25519"],
+)
+def test_the_hpke_fingerprint_covers_either_key_format(key_format: str, size: int) -> None:
+    key = bytes(range(256)) * (size // 256) + bytes(size % 256)
+    items = (CryptoMaterialItem(CRYPTO_MATERIAL_ID_HPKE, key_format, key.hex()),)
+    assert measured_keys(items).hpke_public_key_fp == hashlib.sha256(key).hexdigest()
+    extra = (CryptoMaterialItem(CRYPTO_MATERIAL_ID_HPKE, "https://example.com/key/v9", key.hex()),)
+    assert measured_keys(extra).hpke_public_key_fp is None, "an hpke item in another format endorses no HPKE key"
+
+    facts = VerifiedFacts(
+        code_digest="d" * 64,
+        code_tag="v1",
+        config_repo="org/repo",
+        code_measurement=ExpectedSEVSNP(launch=bytes(48)),
+        enclave_measurement=SEVSNP(launch=bytes(48)),
+        crypto_material=items,
+    )
+    assert (facts.hpke_public_key, facts.hpke_public_key_format) == (key.hex(), key_format)
+    other = dataclasses.replace(facts, crypto_material=extra)
+    assert (other.hpke_public_key, other.hpke_public_key_format) == (None, None)
