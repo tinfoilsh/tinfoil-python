@@ -219,7 +219,7 @@ def test_a_hybrid_key_that_fails_the_mlkem_check_is_an_attestation_error() -> No
 def test_unsupported_kem_transport_refuses_every_request() -> None:
     with (
         httpx.Client(transport=UnsupportedKEMTransport()) as client,
-        pytest.raises(ConfigurationError, match="lacks ML-KEM"),
+        pytest.raises(ConfigurationError, match="lacks ML-KEM or refuses it"),
     ):
         client.post("https://enclave.example/v1", content=b"x")
 

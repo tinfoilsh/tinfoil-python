@@ -17,6 +17,8 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PublicKey
 from ehbp import ServerIdentity
 from ehbp.protocol import ENCAPSULATED_KEY_HEADER, KEYS_MEDIA_TYPE, KEYS_PATH
 
@@ -45,6 +47,7 @@ from tinfoil._clients import (
 from tinfoil._ehbp import NO_HYBRID_KEM
 from tinfoil._errors import AttestationError, ConfigurationError, NetworkError, TinfoilError
 from tinfoil._gateway import Catalog, CatalogEntry, ModelPin, ReplicaVerification, rank
+from tinfoil._keys import is_key_rejection
 from tinfoil._tls import PinnedTransport
 from tinfoil._transport import CLIENT_CLOSED
 from tinfoil._trust import AuthorizedBy, EitherPin, EmbeddedConfig, ProjectPin, RepoPin, SignedBy, Trust
@@ -1609,3 +1612,51 @@ class TestHPKEPQItem:
         with pytest.raises(AttestationError, match='endorses no "hpke" key'):
             EnclaveHTTPClient("enclave.example", RepoPin("org/repo"), transport=EHBP())
         assert {r.url.path for r in network.requests} == {ATTESTATION_PATH}, "nothing but attestation is sent"
+
+    def test_mlkem_refused_at_runtime_is_a_configuration_error_without_fallback(
+        self, network: Network, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An OpenSSL that was built with ML-KEM can still refuse it at runtime, for example under a FIPS-only
+        provider: loading the hpke-pq key then raises UnsupportedAlgorithm. Every EHBP request is a
+        ConfigurationError, nothing is sent, the enclave isn't verified again and the hpke key isn't used."""
+        monkeypatch.setattr(_transport, "hybrid_kem_supported", lambda: True)
+
+        def refuse(_: bytes) -> None:
+            raise UnsupportedAlgorithm("ML-KEM is not available under this provider")
+
+        monkeypatch.setattr(MLKEM768PublicKey, "from_public_bytes", staticmethod(refuse))
+        legacy, _ = self.serve_both(network, pq_key="ff" * 1216)
+        client = EnclaveHTTPClient("enclave.example", RepoPin("org/repo"), transport=EHBP())
+        assert network.hosts() == ["enclave.example"], "the document verifies once"
+        for _ in range(2):
+            with pytest.raises(ConfigurationError, match=re.escape(NO_HYBRID_KEM)):
+                client.http_client.post("https://enclave.example/v1/x", content=b"hi")
+        assert network.requests == [], "nothing is sent and the enclave isn't verified again"
+        assert legacy.encapsulated_keys == [], "nothing is sealed to the hpke key instead"
+        assert client.current_verification() is not None
+        client.close()
+
+    @requires_mlkem
+    def test_a_rejected_hpke_pq_request_never_falls_back_to_the_hpke_key(self, network: Network) -> None:
+        """An enclave that answers every body sealed to the hpke-pq key with a key configuration mismatch: the
+        client verifies again and replays once, sealed to the hpke-pq key each time, and the request fails. No
+        attempt is sealed with kem_id 0x0020."""
+        legacy, hybrid = self.serve_both(network)
+        assert hybrid is not None
+        served = network.handler
+        hybrid_encs: list[int] = []
+
+        def reject_hybrid(request: httpx.Request) -> httpx.Response:
+            enc = request.headers.get(ENCAPSULATED_KEY_HEADER, "")
+            if len(enc) == 2 * 1120:
+                hybrid_encs.append(len(enc) // 2)
+                hybrid.rotated = True
+            return served(request)
+
+        network.handler = reject_hybrid
+        with EnclaveHTTPClient("enclave.example", RepoPin("org/repo"), transport=EHBP()) as client:
+            with pytest.raises(AttestationError) as err:
+                client.http_client.post("https://enclave.example/v1/x", content=b"hi")
+            assert is_key_rejection(err.value)
+        assert hybrid_encs == [1120, 1120], "the first attempt and its one replay, both sealed to the hpke-pq key"
+        assert legacy.encapsulated_keys == [], "no attempt is sealed with kem_id 0x0020"

@@ -34,6 +34,7 @@ from tinfoil._ehbp import (
     NO_HPKE_KEY,
     AsyncSealingTransport,
     AsyncUnsupportedKEMTransport,
+    HybridKEMUnavailable,
     SealingTransport,
     UnsupportedKEMTransport,
     check_ehbp,
@@ -143,7 +144,11 @@ class EHBPMode:
         key = _sealing_key(verified)
         if key is None:
             return UnsupportedKEMTransport()
-        return SealingTransport(server_identity(*key))
+        try:
+            return SealingTransport(server_identity(*key))
+        except HybridKEMUnavailable:
+            # Refuse requests under a verification that stays valid, rather than fail it and verify again.
+            return UnsupportedKEMTransport()
 
 
 class AsyncEHBPMode:
@@ -158,7 +163,10 @@ class AsyncEHBPMode:
         key = _sealing_key(verified)
         if key is None:
             return AsyncUnsupportedKEMTransport()
-        return AsyncSealingTransport(server_identity(*key))
+        try:
+            return AsyncSealingTransport(server_identity(*key))
+        except HybridKEMUnavailable:
+            return AsyncUnsupportedKEMTransport()
 
 
 def _validate_tls(request: httpx.Request) -> None:

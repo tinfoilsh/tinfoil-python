@@ -78,7 +78,11 @@ that served the document; the caller must bind its traffic to them:
   instead of `hpke_public_key` when it is set; the enclave holds both keys.
   Where you seal to it, a failed ML-KEM check on it is a failure, not a
   reason to fall back to the `hpke` key. Where you can't use MLKEM768-X25519,
-  ignore it and use the `hpke` key.
+  ignore it and use the `hpke` key. `hpke_pq_public_key` is also None for an
+  `hpke-pq` item in another format, which doesn't mean that the document has
+  no such item: a consumer that uses this verifier alone must look for an
+  `hpke-pq` item in `crypto_material` and reject the document when that item
+  is in a format other than `KEY_MLKEM768_X25519_HPKE_V1_FORMAT`.
 - `verified.freshness_expires_at`: stop using the result at this instant
   and verify a fresh document. It is the earliest approval/freshness deadline
   or current CPU collateral expiry, including when every reference is embedded.
