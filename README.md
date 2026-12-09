@@ -193,7 +193,7 @@ The attestation relay serves `GET {url}/.well-known/tinfoil-attestation?nonce=..
 
 ## The gateway
 
-Tinfoil's gateway serves many models behind one URL; a gateway client seals each request to a verified replica of the model that the request names. `model_pins` pins a model to the repository that its replicas must run. A gateway client serves the models that its `model_pins` name, and a model without a pin only from the `tinfoil-inference` config registry project that the gateway's catalog names for it; a request for any other model fails with a `ConfigurationError` without contacting a replica. `policy` applies to the models without a pin and to the pins that set none; a pin's own `policy` replaces it. The gateway clients are experimental and may change in a later release.
+Tinfoil's gateway serves many models behind one URL; a gateway client seals each request to a verified replica of the model that the request names. `model_pins` pins a model to the GitHub repository that its replicas must run; a replica that attests through a config registry project of the same name doesn't satisfy the pin, because the two namespaces have unrelated owners. A gateway client serves the models that its `model_pins` name, and a model without a pin only from the `tinfoil-inference` config registry project that the gateway's catalog names for it; a request for any other model fails with a `ConfigurationError` without contacting a replica. `policy` applies to the models without a pin and to the pins that set none; a pin's own `policy` replaces it. The gateway clients are experimental and may change in a later release.
 
 ```python
 import os
