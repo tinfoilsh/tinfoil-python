@@ -2,6 +2,12 @@
 
 The client verifies enclaves with version 3 of Tinfoil's attestation format, through a verifier that is its own package, `tinfoil.verifier`. The low-level clients are `httpx` clients for one route each, and `OpenAIClient` is an `openai` client subclass built on top of one of them, so every HTTP resource of the `openai` package is available and the OpenAI client is the client itself; the websocket entry points are refused, as the table below says. The OpenAI clients need the optional `openai` extra: install `tinfoil[openai]`.
 
+## From 0.16.0rc5
+
+A connection that the TLS transport pins to the attested key, which the enclave and router clients use by default, now offers TLS 1.3 only, and on Python 3.15 and later only the hybrid post-quantum key exchange groups `X25519MLKEM768`, `SecP256r1MLKEM768` and `SecP384r1MLKEM1024`. A pinned connection to a server or proxy that can't do TLS 1.3, or on Python 3.15 and later that accepts none of those groups, now fails the handshake with a `NetworkError` rather than an `httpx.ConnectError`, and no request is sent. On Python 3.15 and later linked to an OpenSSL older than 3.5, constructing a client with the TLS transport is a `ConfigurationError`; use the EHBP transport there. Unpinned connections, such as the attestation fetch, router discovery, relays and the gateway catalog, keep the default TLS settings of `httpx`.
+
+The `cryptography` requirement rises from 42 to 48. `VerifiedFacts.hpke_public_key` can now return a 1216-byte MLKEM768-X25519 key as well as a 32-byte X25519 key; the new `hpke_public_key_format` names the format that it is in. Code that assumes a 32-byte key should check the format. With a `cryptography` built against an OpenSSL older than 3.5, which lacks ML-KEM, an EHBP request to an enclave whose key is hybrid is a `ConfigurationError` that is raised before anything is sent.
+
 ## From 0.16.0rc4
 
 The router clients no longer fetch a list of routers from `https://atc.tinfoil.sh/routers` and then the document of each router that they try. They make one request per candidate, `GET https://atc.tinfoil.sh/router-attestation?nonce={hex}`, and the endpoint picks a router and returns that router's document for the client's nonce, with the router's host in the `Tinfoil-Router-Host` header. A router that fails verification is excluded from the next request, as `&exclude={hosts}`, and a request that fails ends discovery with the fallback, `inference.tinfoil.sh`.
