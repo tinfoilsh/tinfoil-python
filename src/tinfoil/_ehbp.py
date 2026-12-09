@@ -17,8 +17,14 @@ to a key it no longer holds with a key configuration mismatch, which is
 reported as a ``PeerLacksKeyError`` so that the attested transport verifies
 again. Every other protocol failure means the channel is not bound to the
 attested key and is an AttestationError, whether it is detected before the
-response body is handed over or while the body is read: a response chunk
-that does not open is reported from the read that reached it.
+response is handed over or while the body is read. An encrypted 1xx or 2xx
+response, one that carries a response nonce, is handed over only once its
+first chunk opens, so a first chunk that does not open, or a success that
+ends before any chunk, is reported from the call that would return the
+response; a later chunk that does not open is reported from the read that
+reached it. A 4xx or 5xx response may carry an empty body, and a 4xx or 5xx
+without a response nonce, such as an intermediary's error, passes through
+unauthenticated.
 """
 
 from __future__ import annotations
@@ -177,9 +183,10 @@ class AsyncSealingTransport(httpx.AsyncBaseTransport):
 
 
 class _OpeningStream(httpx.SyncByteStream):
-    """A response stream whose chunks are opened as they are read: a chunk that fails to open, or a body that
-    ends without its final frame, is an AttestationError raised from the read that reached it, with the
-    protocol error as its cause."""
+    """A response stream whose chunks after the first are opened as they are read: a chunk that fails to open,
+    or a body that ends without its final frame, is an AttestationError raised from the read that reached it,
+    with the protocol error as its cause. On an encrypted 1xx or 2xx response, the first chunk opened before the
+    response was handed over."""
 
     def __init__(self, inner: httpx.SyncByteStream | httpx.AsyncByteStream) -> None:
         self._inner = inner

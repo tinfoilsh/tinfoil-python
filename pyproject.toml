@@ -14,7 +14,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.28",
-    "tinfoil-ehbp>=0.7.2",
+    "tinfoil-ehbp>=0.8.0",
     "cryptography>=48",
     "sigstore-models>=0.0.6",
     "rfc3161-client>=1.0.7",
