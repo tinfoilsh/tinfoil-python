@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 from ehbp import ServerIdentity
-from ehbp.protocol import KEYS_MEDIA_TYPE, KEYS_PATH
+from ehbp.protocol import ENCAPSULATED_KEY_HEADER, KEYS_MEDIA_TYPE, KEYS_PATH
 
 from tests import document_builder
 from tests.client.helpers import (
@@ -50,7 +50,9 @@ from tinfoil._transport import CLIENT_CLOSED
 from tinfoil._trust import AuthorizedBy, EitherPin, EmbeddedConfig, ProjectPin, RepoPin, SignedBy, Trust
 from tinfoil._types import EHBP
 from tinfoil.verifier import (
+    CRYPTO_MATERIAL_ID_HPKE_PQ,
     KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+    KEY_X25519_HPKE_V1_FORMAT,
     LAYER_PROVENANCE,
     CryptoMaterialItem,
     EndorsedArtifacts,
@@ -1491,3 +1493,118 @@ class TestHPKEKeyFormats:
         assert hybrid.plaintexts == []
         assert client.current_verification() is not None
         client.close()
+
+
+class TestHPKEPQItem:
+    """The optional ``hpke-pq`` item: EHBP seals to it where MLKEM768-X25519 is available and to the ``hpke`` key
+    otherwise, and an ``hpke-pq`` key that fails its checks never falls back to the ``hpke`` key."""
+
+    @staticmethod
+    def serve_both(network: Network, pq_key: str | None = None) -> tuple[EHBPServer, EHBPServer | None]:
+        """Serves a document with an X25519 ``hpke`` item and an ``hpke-pq`` item, and makes the enclave a server
+        that holds both keys and opens a body sealed to either, choosing the key by the length of the encapsulated
+        key. ``pq_key`` replaces the ``hpke-pq`` key, and the enclave then holds only the X25519 key. The enclave
+        also answers key discovery with an X25519 config, which a client must not consult."""
+        legacy = network.ehbp
+        hybrid = EHBPServer(hybrid=True) if pq_key is None else None
+        document = network.serve("enclave.example", hpke=legacy.public_key_hex)
+        pq = hybrid.public_key_hex if hybrid is not None else pq_key
+        assert pq is not None
+        item = CryptoMaterialItem(CRYPTO_MATERIAL_ID_HPKE_PQ, KEY_MLKEM768_X25519_HPKE_V1_FORMAT, pq)
+        network.documents["enclave.example"] = dataclasses.replace(
+            document, crypto_material=(*document.crypto_material, item)
+        )
+        config = ServerIdentity.from_public_key_hex(legacy.public_key_hex).marshal_public_config()
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            if request.url.path == KEYS_PATH:
+                return response(200, config, {"Content-Type": KEYS_MEDIA_TYPE})
+            enc = request.headers.get(ENCAPSULATED_KEY_HEADER, "")
+            if hybrid is not None and len(enc) == 2 * 1120:
+                return hybrid.handle(request)
+            return legacy.handle(request)
+
+        network.handler = handle
+        return legacy, hybrid
+
+    @requires_mlkem
+    def test_both_items_seal_to_the_hpke_pq_key(self, network: Network) -> None:
+        legacy, hybrid = self.serve_both(network)
+        assert hybrid is not None
+        with EnclaveHTTPClient("enclave.example", RepoPin("org/repo"), transport=EHBP()) as client:
+            facts = facts_of(client.ensure_verified())
+            assert facts.hpke_pq_public_key == hybrid.public_key_hex
+            assert facts.hpke_public_key == legacy.public_key_hex
+            assert client.http_client.post("https://enclave.example/v1/x", content=b"hi").content == b"echo:hi"
+        assert [len(enc) for enc in hybrid.encapsulated_keys] == [1120], "kem_id 0x647a: sealed to the hpke-pq key"
+        assert legacy.encapsulated_keys == []
+        assert all(r.url.path != KEYS_PATH for r in network.requests), "key discovery is not consulted"
+
+    @requires_mlkem
+    @pytest.mark.asyncio
+    async def test_async_both_items_seal_to_the_hpke_pq_key(self, network: Network) -> None:
+        legacy, hybrid = self.serve_both(network)
+        assert hybrid is not None
+        async with await AsyncEnclaveHTTPClient.create(
+            "enclave.example", RepoPin("org/repo"), transport=EHBP()
+        ) as client:
+            assert (await client.http_client.post("https://enclave.example/v1/x", content=b"hi")).content == b"echo:hi"
+        assert [len(enc) for enc in hybrid.encapsulated_keys] == [1120]
+        assert legacy.encapsulated_keys == []
+
+    def test_without_mlkem768_x25519_both_items_seal_to_the_hpke_key(
+        self, network: Network, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without ML-KEM, the hpke-pq key is ignored, not checked, and the X25519 hpke key is used. The hpke-pq
+        key here is arbitrary bytes, which a client that sealed to it or checked it would refuse."""
+        monkeypatch.setattr(_transport, "hybrid_kem_supported", lambda: False)
+        legacy, _ = self.serve_both(network, pq_key="ff" * 1216)
+        with EnclaveHTTPClient("enclave.example", RepoPin("org/repo"), transport=EHBP()) as client:
+            assert client.http_client.post("https://enclave.example/v1/x", content=b"hi").content == b"echo:hi"
+            assert facts_of(client.ensure_verified()).hpke_pq_public_key == "ff" * 1216, "the item is preserved"
+        assert [len(enc) for enc in legacy.encapsulated_keys] == [32], "kem_id 0x0020: sealed to the hpke key"
+        assert all(r.url.path != KEYS_PATH for r in network.requests)
+
+    @requires_mlkem
+    def test_hpke_pq_key_failing_the_mlkem_check_doesnt_fall_back(self, network: Network) -> None:
+        raw = bytearray(bytes.fromhex(EHBPServer(hybrid=True).public_key_hex))
+        raw[1150] |= 0xF0  # the last ML-KEM-768 coefficient becomes 4095, at or above q = 3329
+        raw[1151] = 0xFF
+        legacy, _ = self.serve_both(network, pq_key=raw.hex())
+        with pytest.raises(AttestationError, match="HPKE public key"):
+            EnclaveHTTPClient("enclave.example", RepoPin("org/repo"), transport=EHBP())
+        assert {r.url.path for r in network.requests} == {ATTESTATION_PATH}, "only attestation was fetched"
+        assert legacy.encapsulated_keys == [], "nothing was sealed to the hpke key instead"
+
+    @pytest.mark.parametrize("transport", [None, EHBP()], ids=["tls", "ehbp"])
+    @pytest.mark.parametrize(
+        ("pq_format", "pq_key", "message"),
+        [
+            (KEY_X25519_HPKE_V1_FORMAT, "01" * 32, '"hpke-pq" has format "https://tinfoil.sh/key/x25519-hpke/v1"'),
+            ("https://example.com/key/v9", "01" * 32, '"hpke-pq" has format "https://example.com/key/v9"'),
+        ],
+        ids=["x25519", "unknown"],
+    )
+    def test_hpke_pq_item_in_another_format_is_an_attestation_error(
+        self, network: Network, transport: EHBP | None, pq_format: str, pq_key: str, message: str
+    ) -> None:
+        document = network.serve("enclave.example")
+        item = CryptoMaterialItem(CRYPTO_MATERIAL_ID_HPKE_PQ, pq_format, pq_key)
+        network.documents["enclave.example"] = dataclasses.replace(
+            document, crypto_material=(*document.crypto_material, item)
+        )
+        with pytest.raises(AttestationError, match=re.escape(message)):
+            EnclaveHTTPClient("enclave.example", RepoPin("org/repo"), transport=transport)
+
+    @pytest.mark.parametrize("transport", [None, EHBP()], ids=["tls", "ehbp"])
+    @pytest.mark.parametrize("with_pq", [False, True], ids=["tls-only", "hpke-pq-only"])
+    def test_a_document_without_an_hpke_item_is_an_attestation_error(
+        self, network: Network, transport: EHBP | None, with_pq: bool
+    ) -> None:
+        document = network.serve("enclave.example")
+        items = tuple(item for item in document.crypto_material if item.id != "hpke")
+        if with_pq:
+            items += (CryptoMaterialItem(CRYPTO_MATERIAL_ID_HPKE_PQ, KEY_MLKEM768_X25519_HPKE_V1_FORMAT, "ff" * 1216),)
+        network.documents["enclave.example"] = dataclasses.replace(document, crypto_material=items)
+        with pytest.raises(AttestationError, match='endorses no "hpke" key'):
+            EnclaveHTTPClient("enclave.example", RepoPin("org/repo"), transport=transport)

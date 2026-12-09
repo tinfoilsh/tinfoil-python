@@ -507,9 +507,9 @@ def test_transport_failure_fails_verification() -> None:
 def test_modes_require_their_keys() -> None:
     with pytest.raises(AttestationError, match='no "tls" key'):
         TLSMode().new_transport(verification("", tls="", hpke="01" * 32))
-    with pytest.raises(AttestationError, match="no HPKE key"):
+    with pytest.raises(AttestationError, match='no "hpke" key'):
         EHBPMode().new_transport(verification("key", hpke=None))
-    with pytest.raises(AttestationError, match="no HPKE key"):
+    with pytest.raises(AttestationError, match='no "hpke" key'):
         AsyncEHBPMode().new_transport(verification("key", hpke=None))
     with pytest.raises(AttestationError, match='no "tls" key'):
         AsyncTLSMode().new_transport(verification("", tls="", hpke="01" * 32))

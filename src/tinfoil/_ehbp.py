@@ -1,11 +1,14 @@
 """HTTP transports that seal request and response bodies to an attested HPKE key.
 
-A body is sealed to the attested key with the KEM that the key's format
+A body is sealed to an attested key with the KEM that the key's format
 names: DHKEM(X25519, HKDF-SHA256) for the X25519 format, and MLKEM768-X25519
-(X-Wing) for the hybrid format. The enclave's EHBP key discovery is never
+(X-Wing) for the hybrid format. The key is the optional ``hpke-pq`` key when
+the document carries one and the platform implements MLKEM768-X25519, and
+the ``hpke`` key otherwise. The enclave's EHBP key discovery is never
 consulted. The hybrid KEM needs ML-KEM from the OpenSSL that ``cryptography``
 uses, which its wheels bundle; a ``cryptography`` built against an OpenSSL
-older than 3.5 lacks it, and a request sealed to a hybrid key is then a
+older than 3.5 lacks it. Such a build ignores the ``hpke-pq`` key, and a
+request to an enclave whose ``hpke`` key is hybrid is then a
 ConfigurationError before anything is sent.
 
 A sealed request's method, URL and headers are not sealed, and neither is a
@@ -35,7 +38,7 @@ EHBP_TUNNEL = (
     "EHBP seals only request and response bodies, so it can't protect a protocol upgrade, such as a WebSocket, "
     "or a CONNECT tunnel; use the TLS transport on a direct connection"
 )
-NO_HPKE_KEY = "document endorses no HPKE key; cannot use the EHBP transport (use the TLS transport)"
+NO_HPKE_KEY = 'document endorses no "hpke" key'
 NO_HYBRID_KEM = (
     "the enclave's HPKE key is an MLKEM768-X25519 key, and the OpenSSL that the cryptography package uses lacks "
     "ML-KEM (it needs OpenSSL 3.5 or later, which cryptography's wheels bundle); install a cryptography wheel or "

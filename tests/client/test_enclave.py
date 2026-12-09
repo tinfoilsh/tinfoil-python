@@ -353,7 +353,39 @@ def test_verification_without_a_deadline_is_rejected() -> None:
 @pytest.mark.parametrize(
     ("items", "want_hpke", "want_error"),
     [
-        ([("tls", KEY_SPKI_FP_SHA256_V1_FORMAT, "fp")], None, None),
+        ([("tls", KEY_SPKI_FP_SHA256_V1_FORMAT, "fp")], None, 'endorses no "hpke" key'),
+        (
+            [("tls", KEY_SPKI_FP_SHA256_V1_FORMAT, "fp"), ("hpke-pq", KEY_MLKEM768_X25519_HPKE_V1_FORMAT, "pq")],
+            None,
+            'endorses no "hpke" key',
+        ),
+        (
+            [
+                ("tls", KEY_SPKI_FP_SHA256_V1_FORMAT, "fp"),
+                ("hpke", KEY_X25519_HPKE_V1_FORMAT, "hk"),
+                ("hpke-pq", KEY_MLKEM768_X25519_HPKE_V1_FORMAT, "pq"),
+            ],
+            "hk",
+            None,
+        ),
+        (
+            [
+                ("tls", KEY_SPKI_FP_SHA256_V1_FORMAT, "fp"),
+                ("hpke", KEY_X25519_HPKE_V1_FORMAT, "hk"),
+                ("hpke-pq", KEY_X25519_HPKE_V1_FORMAT, "pq"),
+            ],
+            None,
+            '"hpke-pq" has format "https://tinfoil.sh/key/x25519-hpke/v1", want an MLKEM768-X25519 HPKE key',
+        ),
+        (
+            [
+                ("tls", KEY_SPKI_FP_SHA256_V1_FORMAT, "fp"),
+                ("hpke", KEY_X25519_HPKE_V1_FORMAT, "hk"),
+                ("hpke-pq", "unexpected", "pq"),
+            ],
+            None,
+            '"hpke-pq" has format "unexpected"',
+        ),
         ([("tls", KEY_SPKI_FP_SHA256_V1_FORMAT, "fp"), ("hpke", KEY_X25519_HPKE_V1_FORMAT, "hk")], "hk", None),
         (
             [("tls", KEY_SPKI_FP_SHA256_V1_FORMAT, "fp"), ("hpke", KEY_MLKEM768_X25519_HPKE_V1_FORMAT, "hk")],

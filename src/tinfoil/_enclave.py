@@ -23,6 +23,7 @@ from tinfoil._fetch import fetch_document, fetch_document_async, is_authority
 from tinfoil._types import DEFAULT_HTTP_TIMEOUT, OnVerificationAttempt, TimeoutTypes, VerificationCheck
 from tinfoil.verifier import (
     CRYPTO_MATERIAL_ID_HPKE,
+    CRYPTO_MATERIAL_ID_HPKE_PQ,
     CRYPTO_MATERIAL_ID_TLS,
     KEY_SPKI_FP_SHA256_V1_FORMAT,
     ConfigTrust,
@@ -383,8 +384,9 @@ def is_fresh(verified: VerifiedFacts) -> bool:
 
 
 def validate_transport_keys(verified: VerifiedFacts) -> None:
-    """Requires the keys a transport binds traffic to: the TLS key, and the HPKE key when the document endorses
-    one, in either HPKE key format. A key item in another format is an AttestationError under either transport."""
+    """Requires the keys a transport binds traffic to, under either transport: the TLS key, the HPKE key in either
+    HPKE key format, and the optional post-quantum HPKE key in the MLKEM768-X25519 format when the document carries
+    one. A missing TLS or HPKE key, or a key item in another format, is an AttestationError."""
     for item in verified.crypto_material:
         if item.id == CRYPTO_MATERIAL_ID_TLS and item.format != KEY_SPKI_FP_SHA256_V1_FORMAT:
             raise AttestationError(
@@ -392,10 +394,16 @@ def validate_transport_keys(verified: VerifiedFacts) -> None:
             )
     if verified.tls_public_key_fp is None:
         raise AttestationError(f'document endorses no "{CRYPTO_MATERIAL_ID_TLS}" key')
+    # The verifier decides which formats carry each HPKE key: an accessor is None for an item in any other format.
     for item in verified.crypto_material:
-        # The verifier decides which formats carry an HPKE key: hpke_public_key is the item in one of them.
         if item.id == CRYPTO_MATERIAL_ID_HPKE and verified.hpke_public_key is None:
             raise AttestationError(f'crypto_material item "{item.id}" has format "{item.format}", want an HPKE key')
+        if item.id == CRYPTO_MATERIAL_ID_HPKE_PQ and verified.hpke_pq_public_key is None:
+            raise AttestationError(
+                f'crypto_material item "{item.id}" has format "{item.format}", want an MLKEM768-X25519 HPKE key'
+            )
+    if verified.hpke_public_key is None:
+        raise AttestationError(f'document endorses no "{CRYPTO_MATERIAL_ID_HPKE}" key')
 
 
 def retryable(err: TinfoilError) -> bool:
