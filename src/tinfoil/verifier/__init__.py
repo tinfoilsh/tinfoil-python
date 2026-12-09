@@ -65,6 +65,7 @@ from tinfoil.verifier._document.collateral.config import ConfigEndorsement
 from tinfoil.verifier._document.collateral.runtime import RuntimeReference
 from tinfoil.verifier._document.document import (
     CRYPTO_MATERIAL_ID_HPKE,
+    CRYPTO_MATERIAL_ID_HPKE_PQ,
     CRYPTO_MATERIAL_ID_TLS,
     KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
     KEY_SPKI_FP_SHA256_V1_FORMAT,
@@ -144,6 +145,7 @@ from tinfoil.verifier._verifier import Pin, Verifier, parse_reference
 
 __all__ = [
     "CRYPTO_MATERIAL_ID_HPKE",
+    "CRYPTO_MATERIAL_ID_HPKE_PQ",
     "CRYPTO_MATERIAL_ID_TLS",
     "KEY_MLKEM768_X25519_HPKE_V1_FORMAT",
     "KEY_SPKI_FP_SHA256_V1_FORMAT",

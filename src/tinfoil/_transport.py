@@ -34,6 +34,7 @@ from tinfoil._ehbp import (
     NO_HPKE_KEY,
     AsyncSealingTransport,
     AsyncUnsupportedKEMTransport,
+    HybridKEMUnavailable,
     SealingTransport,
     UnsupportedKEMTransport,
     check_ehbp,
@@ -129,9 +130,10 @@ class AsyncTLSMode:
 
 
 class EHBPMode:
-    """Seals bodies to the attested HPKE key, with the KEM that its format names, and sends them over a plain
-    transport. On a platform without MLKEM768-X25519, the transport for a hybrid key refuses every request with a
-    ConfigurationError."""
+    """Seals bodies to an attested HPKE key, with the KEM that its format names, and sends them over a plain
+    transport: the ``hpke-pq`` key when the document carries one and the platform implements MLKEM768-X25519, and
+    the ``hpke`` key otherwise. On a platform without MLKEM768-X25519, the transport for a hybrid ``hpke`` key
+    refuses every request with a ConfigurationError."""
 
     buffers_request_bodies = True
 
@@ -139,10 +141,14 @@ class EHBPMode:
         check_ehbp(request)
 
     def new_transport(self, verified: VerifiedFacts) -> httpx.BaseTransport:
-        key, key_format = _hpke_key(verified)
-        if key_format == KEY_MLKEM768_X25519_HPKE_V1_FORMAT and not hybrid_kem_supported():
+        key = _sealing_key(verified)
+        if key is None:
             return UnsupportedKEMTransport()
-        return SealingTransport(server_identity(key, key_format))
+        try:
+            return SealingTransport(server_identity(*key))
+        except HybridKEMUnavailable:
+            # Refuse requests under a verification that stays valid, rather than fail it and verify again.
+            return UnsupportedKEMTransport()
 
 
 class AsyncEHBPMode:
@@ -154,10 +160,13 @@ class AsyncEHBPMode:
         check_ehbp(request)
 
     def new_transport(self, verified: VerifiedFacts) -> httpx.AsyncBaseTransport:
-        key, key_format = _hpke_key(verified)
-        if key_format == KEY_MLKEM768_X25519_HPKE_V1_FORMAT and not hybrid_kem_supported():
+        key = _sealing_key(verified)
+        if key is None:
             return AsyncUnsupportedKEMTransport()
-        return AsyncSealingTransport(server_identity(key, key_format))
+        try:
+            return AsyncSealingTransport(server_identity(*key))
+        except HybridKEMUnavailable:
+            return AsyncUnsupportedKEMTransport()
 
 
 def _validate_tls(request: httpx.Request) -> None:
@@ -210,11 +219,23 @@ def _tls_key(verified: VerifiedFacts) -> str:
     return key
 
 
-def _hpke_key(verified: VerifiedFacts) -> tuple[str, str]:
-    """The attested HPKE key and its format."""
+def _sealing_key(verified: VerifiedFacts) -> tuple[str, str] | None:
+    """The attested HPKE key to seal to and its format: the ``hpke-pq`` key when the document carries one and the
+    platform implements MLKEM768-X25519, and the ``hpke`` key otherwise. A document without an ``hpke`` key is an
+    AttestationError, even when it carries an ``hpke-pq`` key. None when that key is hybrid and the
+    platform can't seal to it. Where the platform has ML-KEM, the chosen key, if hybrid, is checked when it is
+    loaded, and a failed check is an AttestationError: the choice never falls back to the other key. Without
+    ML-KEM, no key is checked: the ``hpke-pq`` key is ignored, and a hybrid ``hpke`` key gives None."""
     key, key_format = verified.hpke_public_key, verified.hpke_public_key_format
     if key is None or key_format is None:
+        # Even with an hpke-pq key: the hpke key is what every EHBP client can fall back to.
         raise AttestationError(NO_HPKE_KEY)
+    hybrid = hybrid_kem_supported()
+    pq_key = verified.hpke_pq_public_key
+    if pq_key is not None and hybrid:
+        return pq_key, KEY_MLKEM768_X25519_HPKE_V1_FORMAT
+    if key_format == KEY_MLKEM768_X25519_HPKE_V1_FORMAT and not hybrid:
+        return None
     return key, key_format
 
 

@@ -17,6 +17,7 @@ from tests import document_builder
 from tests import verifier_fixtures as vf
 from tinfoil.verifier import (
     CRYPTO_MATERIAL_ID_HPKE,
+    CRYPTO_MATERIAL_ID_HPKE_PQ,
     KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
     KEY_X25519_HPKE_V1_FORMAT,
     LAYER_ENVELOPE,
@@ -288,3 +289,44 @@ def test_the_hpke_fingerprint_covers_either_key_format(key_format: str, size: in
     assert (facts.hpke_public_key, facts.hpke_public_key_format) == (key.hex(), key_format)
     other = dataclasses.replace(facts, crypto_material=extra)
     assert (other.hpke_public_key, other.hpke_public_key_format) == (None, None)
+
+
+def test_the_hpke_pq_item_has_its_own_accessor_and_fingerprint() -> None:
+    """The optional hpke-pq item is reported next to the hpke item: only in the MLKEM768-X25519 format, with its own
+    fingerprint, and never in place of the hpke key."""
+    x25519 = bytes(range(32))
+    hybrid = bytes(range(256)) * 4 + bytes(range(192))
+    both = (
+        CryptoMaterialItem(CRYPTO_MATERIAL_ID_HPKE, KEY_X25519_HPKE_V1_FORMAT, x25519.hex()),
+        CryptoMaterialItem(CRYPTO_MATERIAL_ID_HPKE_PQ, KEY_MLKEM768_X25519_HPKE_V1_FORMAT, hybrid.hex()),
+    )
+    measured = measured_keys(both)
+    assert measured.hpke_public_key_fp == hashlib.sha256(x25519).hexdigest()
+    assert measured.hpke_pq_public_key_fp == hashlib.sha256(hybrid).hexdigest()
+    report = VerificationReport(
+        steps=(),
+        partial_facts=PartialFacts(measured=measured),
+        metadata=VerificationMetadata(SoftwareIdentity("test", "0"), datetime.now(UTC)),
+    )
+    assert report.to_dict()["partial_facts"]["measured"] == {
+        "hpke_public_key_fp": measured.hpke_public_key_fp,
+        "hpke_pq_public_key_fp": measured.hpke_pq_public_key_fp,
+    }
+    assert hybrid.hex() not in report.to_json(), "the report never holds the key itself"
+
+    facts = VerifiedFacts(
+        code_digest="d" * 64,
+        code_tag="v1",
+        config_repo="org/repo",
+        code_measurement=ExpectedSEVSNP(launch=bytes(48)),
+        enclave_measurement=SEVSNP(launch=bytes(48)),
+        crypto_material=both,
+    )
+    assert (facts.hpke_public_key, facts.hpke_public_key_format) == (x25519.hex(), KEY_X25519_HPKE_V1_FORMAT)
+    assert facts.hpke_pq_public_key == hybrid.hex()
+    assert [item["id"] for item in facts.to_dict()["crypto_material"]] == ["hpke", "hpke-pq"]
+
+    classical = (CryptoMaterialItem(CRYPTO_MATERIAL_ID_HPKE_PQ, KEY_X25519_HPKE_V1_FORMAT, x25519.hex()),)
+    assert measured_keys(classical).hpke_pq_public_key_fp is None, "hpke-pq carries only MLKEM768-X25519 keys"
+    assert dataclasses.replace(facts, crypto_material=classical).hpke_pq_public_key is None
+    assert measured_keys(both[:1]).hpke_pq_public_key_fp is None

@@ -24,6 +24,7 @@ from tinfoil.verifier._verification import (
     config_dict,
     crypto_material_data,
     hpke_key_item,
+    hpke_pq_key_item,
     json_text,
     measurement_dict,
     time_str,
@@ -84,9 +85,13 @@ class MeasuredFacts:
     ``VerifiedFacts.tls_public_key_fp`` returns it, or None when it endorses none. Only the policy step binds it to
     the enclave, so in a rejected report it is unverified."""
     hpke_public_key_fp: str | None = None
-    """The lowercase-hex SHA-256 of the bytes of the HPKE public key that the document endorses, in either HPKE key
-    format, never the key itself, or None when it endorses none. It is unverified in a rejected report, as
-    ``tls_public_key_fp`` is."""
+    """The lowercase-hex SHA-256 of the bytes of the HPKE public key that the document endorses as its ``hpke``
+    item, in either HPKE key format, never the key itself, or None when it endorses none. It is unverified in a
+    rejected report, as ``tls_public_key_fp`` is."""
+    hpke_pq_public_key_fp: str | None = None
+    """The lowercase-hex SHA-256 of the bytes of the MLKEM768-X25519 key that the document endorses as its optional
+    ``hpke-pq`` item, never the key itself, or None when it endorses none. It is unverified in a rejected report,
+    as ``tls_public_key_fp`` is."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -172,7 +177,7 @@ class VerificationReport:
               "verified_facts": { ...on success only, as VerifiedFacts.to_dict writes them... },
               "partial_facts": {
                 "expected": {"config_repo", "artifact", "config", "platform", "code_measurement", "measurement"},
-                "measured": {"cpu_measurement", "tls_public_key_fp", "hpke_public_key_fp"}
+                "measured": {"cpu_measurement", "tls_public_key_fp", "hpke_public_key_fp", "hpke_pq_public_key_fp"}
               },
               "metadata": {
                 "verified_at": "<RFC 3339, UTC>",
@@ -224,9 +229,11 @@ def hpke_public_key_fp(key: str) -> str | None:
 def measured_keys(items: tuple[CryptoMaterialItem, ...]) -> MeasuredFacts:
     """The key fingerprints that ``items`` endorse, unverified."""
     hpke = hpke_key_item(items)
+    hpke_pq = hpke_pq_key_item(items)
     return MeasuredFacts(
         tls_public_key_fp=crypto_material_data(items, CRYPTO_MATERIAL_ID_TLS, KEY_SPKI_FP_SHA256_V1_FORMAT),
         hpke_public_key_fp=None if hpke is None else hpke_public_key_fp(hpke.data),
+        hpke_pq_public_key_fp=None if hpke_pq is None else hpke_public_key_fp(hpke_pq.data),
     )
 
 
@@ -310,6 +317,8 @@ def _partial_dict(partial: PartialFacts) -> dict[str, Any]:
             measured_out["tls_public_key_fp"] = measured.tls_public_key_fp
         if measured.hpke_public_key_fp:
             measured_out["hpke_public_key_fp"] = measured.hpke_public_key_fp
+        if measured.hpke_pq_public_key_fp:
+            measured_out["hpke_pq_public_key_fp"] = measured.hpke_pq_public_key_fp
         out["measured"] = measured_out
     return out
 

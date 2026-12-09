@@ -1,11 +1,14 @@
 """HTTP transports that seal request and response bodies to an attested HPKE key.
 
-A body is sealed to the attested key with the KEM that the key's format
+A body is sealed to an attested key with the KEM that the key's format
 names: DHKEM(X25519, HKDF-SHA256) for the X25519 format, and MLKEM768-X25519
-(X-Wing) for the hybrid format. The enclave's EHBP key discovery is never
+(X-Wing) for the hybrid format. The key is the optional ``hpke-pq`` key when
+the document carries one and the platform implements MLKEM768-X25519, and
+the ``hpke`` key otherwise. The enclave's EHBP key discovery is never
 consulted. The hybrid KEM needs ML-KEM from the OpenSSL that ``cryptography``
 uses, which its wheels bundle; a ``cryptography`` built against an OpenSSL
-older than 3.5 lacks it, and a request sealed to a hybrid key is then a
+older than 3.5 lacks it. Such a build ignores the ``hpke-pq`` key, and a
+request to an enclave whose ``hpke`` key is hybrid is then a
 ConfigurationError before anything is sent.
 
 A sealed request's method, URL and headers are not sealed, and neither is a
@@ -23,6 +26,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Iterator
 
 import httpx
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.backends.openssl.backend import backend as _crypto_backend
 from ehbp import AsyncEHBPTransport, EHBPError, EHBPTransport, KeyConfigMismatchError, ServerIdentity
 from ehbp.protocol import KEM_MLKEM768_X25519, KEM_X25519_HKDF_SHA256
@@ -35,11 +39,11 @@ EHBP_TUNNEL = (
     "EHBP seals only request and response bodies, so it can't protect a protocol upgrade, such as a WebSocket, "
     "or a CONNECT tunnel; use the TLS transport on a direct connection"
 )
-NO_HPKE_KEY = "document endorses no HPKE key; cannot use the EHBP transport (use the TLS transport)"
+NO_HPKE_KEY = 'document endorses no "hpke" key'
 NO_HYBRID_KEM = (
     "the enclave's HPKE key is an MLKEM768-X25519 key, and the OpenSSL that the cryptography package uses lacks "
-    "ML-KEM (it needs OpenSSL 3.5 or later, which cryptography's wheels bundle); install a cryptography wheel or "
-    "use the TLS transport"
+    "ML-KEM or refuses it (it needs OpenSSL 3.5 or later, which cryptography's wheels bundle, with a provider that "
+    "offers ML-KEM); install a cryptography wheel, allow ML-KEM, or use the TLS transport"
 )
 
 _KEM_IDS = {
@@ -60,9 +64,19 @@ def check_ehbp(request: httpx.Request) -> None:
         raise ConfigurationError(EHBP_TUNNEL)
 
 
+class HybridKEMUnavailable(ConfigurationError):
+    """``NO_HYBRID_KEM``, raised where ``cryptography`` refuses to load an MLKEM768-X25519 key at runtime although
+    its OpenSSL was built with ML-KEM, for example under a FIPS-only provider. The mode that catches it installs the
+    transport that refuses every request rather than sealing to another key."""
+
+    def __init__(self) -> None:
+        super().__init__(NO_HYBRID_KEM)
+
+
 def hybrid_kem_supported() -> bool:
-    """Whether the platform can seal to an MLKEM768-X25519 key: whether the OpenSSL that ``cryptography`` uses
-    implements ML-KEM."""
+    """Whether the platform can seal to an MLKEM768-X25519 key: whether the OpenSSL that ``cryptography`` uses was
+    built with ML-KEM. A runtime configuration can still refuse it; ``server_identity`` reports that as
+    ``HybridKEMUnavailable``."""
     return bool(_crypto_backend.mlkem_supported())
 
 
@@ -71,13 +85,16 @@ def server_identity(hpke_public_key: str, key_format: str) -> ServerIdentity:
     crypto-material format, names. Raises AttestationError for a format that names no KEM, and for a key that does
     not parse, including an MLKEM768-X25519 key whose ML-KEM-768 part fails the encapsulation key check of FIPS 203
     Section 7.2, which ``cryptography`` performs when it loads the key. The caller checks ``hybrid_kem_supported``
-    first."""
+    first; a key that ``cryptography`` refuses to load as an unsupported algorithm all the same raises
+    ``HybridKEMUnavailable``, a ConfigurationError, since the key itself may be valid."""
     kem_id = _KEM_IDS.get(key_format)
     if kem_id is None:
         raise AttestationError(f"HPKE key format {key_format!r} names no supported KEM")
     try:
         identity = ServerIdentity.from_public_key_hex(hpke_public_key)
     except Exception as err:
+        if _caused_by(err, UnsupportedAlgorithm):
+            raise HybridKEMUnavailable() from err
         raise AttestationError(f"failed to parse HPKE public key: {err}") from err
     # The library picks the KEM from the key's length, which the verifier ties to the format; the KEM id that the
     # key config carries confirms that it picked the one that the format names.
@@ -85,6 +102,16 @@ def server_identity(hpke_public_key: str, key_format: str) -> ServerIdentity:
     if int.from_bytes(config[1:3], "big") != kem_id:
         raise AttestationError(f"HPKE key does not match its format {key_format!r}")
     return identity
+
+
+def _caused_by(err: BaseException, kind: type[BaseException]) -> bool:
+    """Whether ``err`` or an exception in its chain of causes is a ``kind``."""
+    seen: BaseException | None = err
+    while seen is not None:
+        if isinstance(seen, kind):
+            return True
+        seen = seen.__cause__
+    return False
 
 
 class UnsupportedKEMTransport(httpx.BaseTransport):
@@ -194,6 +221,7 @@ __all__ = [
     "NO_HYBRID_KEM",
     "AsyncSealingTransport",
     "AsyncUnsupportedKEMTransport",
+    "HybridKEMUnavailable",
     "SealingTransport",
     "UnsupportedKEMTransport",
     "check_ehbp",

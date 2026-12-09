@@ -87,7 +87,10 @@ _KEY_SIZES = {
 CRYPTO_MATERIAL_ID_TLS = "tls"
 """The conventional id of the TLS key fingerprint."""
 CRYPTO_MATERIAL_ID_HPKE = "hpke"
-"""The conventional id of the HPKE public key."""
+"""The conventional id of the HPKE public key, in either HPKE key format."""
+CRYPTO_MATERIAL_ID_HPKE_PQ = "hpke-pq"
+"""The conventional id of the optional post-quantum HPKE public key, in the MLKEM768-X25519 format only. A consumer
+that can use MLKEM768-X25519 prefers it to the ``hpke`` key."""
 
 NONCE_SIZE = 32
 """The required challenge nonce size in bytes."""
