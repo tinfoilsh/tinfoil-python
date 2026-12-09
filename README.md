@@ -200,11 +200,9 @@ import os
 
 from tinfoil import GatewayHTTPClient, ModelPin, OpenAIClient
 
-http_client = GatewayHTTPClient()
-client = OpenAIClient(http_client, api_key=os.environ["TINFOIL_API_KEY"])
-
 # Serve "gpt-oss-120b" only from the config registry project that it is pinned to.
-pinned = GatewayHTTPClient(model_pins={"gpt-oss-120b": ModelPin(project="tinfoil-inference/gpt-oss-120b")})
+http_client = GatewayHTTPClient(model_pins={"gpt-oss-120b": ModelPin(project="tinfoil-inference/gpt-oss-120b")})
+client = OpenAIClient(http_client, api_key=os.environ["TINFOIL_API_KEY"])
 ```
 
 The gateway's `url` is its origin, `https://inference-gateway.tinfoil.sh/` by default, or the URL that it is mounted under, never the API path: as under an EHBP proxy URL, `OpenAIClient` joins its `api_path`, `/v1/` by default, under it, and the client fetches the catalog and relays attestation under it too, so that `url="https://gateway.example.com/tinfoil"` sends chat completions to `https://gateway.example.com/tinfoil/v1/chat/completions`. `GatewayHTTPClient` also has `models()` for the catalog's model names and `ensure_verified(model)` for the report of a model's verification.
