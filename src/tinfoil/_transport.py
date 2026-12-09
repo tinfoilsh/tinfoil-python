@@ -30,14 +30,23 @@ from typing import Any, Generic, Protocol, TypeVar
 import httpx
 from httpx._client import UseClientDefault  # the sentinel's type; httpx exports only the value
 
-from tinfoil._ehbp import NO_HPKE_KEY, AsyncSealingTransport, SealingTransport, check_ehbp, server_identity
+from tinfoil._ehbp import (
+    NO_HPKE_KEY,
+    AsyncSealingTransport,
+    AsyncUnsupportedKEMTransport,
+    SealingTransport,
+    UnsupportedKEMTransport,
+    check_ehbp,
+    hybrid_kem_supported,
+    server_identity,
+)
 from tinfoil._enclave import DEADLINE_EXCEEDED, FRESHNESS_EXPIRED, Enclave, is_fresh
 from tinfoil._errors import AttestationError, ConfigurationError, NetworkError, TinfoilError
 from tinfoil._keys import PeerLacksKeyError, key_rejection
 from tinfoil._tls import NO_TLS, AsyncPinnedTransport, PinnedTransport, pinned_ssl_context
 from tinfoil._types import DEFAULT_HTTP_TIMEOUT, EHBP, TLS, TimeoutTypes, Transport, VerificationAttempt
 from tinfoil._url import validate_proxy_url
-from tinfoil.verifier import VerificationReport, VerifiedFacts
+from tinfoil.verifier import KEY_MLKEM768_X25519_HPKE_V1_FORMAT, VerificationReport, VerifiedFacts
 
 CLIENT_CLOSED = "client is closed"
 """The message of the ConfigurationError that a closed client raises."""
@@ -120,7 +129,9 @@ class AsyncTLSMode:
 
 
 class EHBPMode:
-    """Seals bodies to the attested HPKE key and sends them over a plain transport."""
+    """Seals bodies to the attested HPKE key, with the KEM that its format names, and sends them over a plain
+    transport. On a platform without MLKEM768-X25519, the transport for a hybrid key refuses every request with a
+    ConfigurationError."""
 
     buffers_request_bodies = True
 
@@ -128,7 +139,10 @@ class EHBPMode:
         check_ehbp(request)
 
     def new_transport(self, verified: VerifiedFacts) -> httpx.BaseTransport:
-        return SealingTransport(server_identity(_hpke_key(verified)))
+        key, key_format = _hpke_key(verified)
+        if key_format == KEY_MLKEM768_X25519_HPKE_V1_FORMAT and not hybrid_kem_supported():
+            return UnsupportedKEMTransport()
+        return SealingTransport(server_identity(key, key_format))
 
 
 class AsyncEHBPMode:
@@ -140,7 +154,10 @@ class AsyncEHBPMode:
         check_ehbp(request)
 
     def new_transport(self, verified: VerifiedFacts) -> httpx.AsyncBaseTransport:
-        return AsyncSealingTransport(server_identity(_hpke_key(verified)))
+        key, key_format = _hpke_key(verified)
+        if key_format == KEY_MLKEM768_X25519_HPKE_V1_FORMAT and not hybrid_kem_supported():
+            return AsyncUnsupportedKEMTransport()
+        return AsyncSealingTransport(server_identity(key, key_format))
 
 
 def _validate_tls(request: httpx.Request) -> None:
@@ -193,11 +210,12 @@ def _tls_key(verified: VerifiedFacts) -> str:
     return key
 
 
-def _hpke_key(verified: VerifiedFacts) -> str:
-    key = verified.hpke_public_key
-    if key is None:
+def _hpke_key(verified: VerifiedFacts) -> tuple[str, str]:
+    """The attested HPKE key and its format."""
+    key, key_format = verified.hpke_public_key, verified.hpke_public_key_format
+    if key is None or key_format is None:
         raise AttestationError(NO_HPKE_KEY)
-    return key
+    return key, key_format
 
 
 class _State(Generic[_T]):

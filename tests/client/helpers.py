@@ -29,7 +29,11 @@ from ehbp.protocol import (
     HPKE_REQUEST_INFO,
     RESPONSE_NONCE_HEADER,
 )
+from ehbp.xwing import XWing, XWingPrivateKey
 from pyhpke import AEADId, CipherSuite, KDFId, KEMId, KEMKey
+from pyhpke.aead import AEAD
+from pyhpke.kdf import KDF
+from pyhpke.kem_key_interface import KEMKeyInterface
 
 from tests import pki
 from tinfoil._enclave import Enclave
@@ -39,6 +43,7 @@ from tinfoil._types import OnVerificationAttempt, VerificationAttempt
 from tinfoil.verifier import (
     CRYPTO_MATERIAL_ID_HPKE,
     CRYPTO_MATERIAL_ID_TLS,
+    KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
     KEY_SPKI_FP_SHA256_V1_FORMAT,
     KEY_X25519_HPKE_V1_FORMAT,
     REGISTER_SIZE,
@@ -71,16 +76,21 @@ def verification(
     tls: str | None = None,
     hpke: str | None = HPKE_KEY,
     tag: str | None = None,
+    hpke_format: str | None = None,
 ) -> VerifiedFacts:
     """A verification endorsing a TLS fingerprint and an HPKE key. ``key`` is the TLS fingerprint and the code
     tag unless ``tls`` or ``tag`` overrides it; ``deadline`` defaults to an hour from now, and None leaves the
-    verification without a deadline."""
+    verification without a deadline. ``hpke_format`` is the HPKE item's format, by default the hybrid format for a
+    1216-byte key and the X25519 format otherwise."""
     items: list[CryptoMaterialItem] = []
     fingerprint = key if tls is None else tls
     if fingerprint:
         items.append(CryptoMaterialItem(CRYPTO_MATERIAL_ID_TLS, KEY_SPKI_FP_SHA256_V1_FORMAT, fingerprint))
     if hpke:
-        items.append(CryptoMaterialItem(CRYPTO_MATERIAL_ID_HPKE, KEY_X25519_HPKE_V1_FORMAT, hpke))
+        if hpke_format is None:
+            hybrid = len(hpke) == 2 * 1216
+            hpke_format = KEY_MLKEM768_X25519_HPKE_V1_FORMAT if hybrid else KEY_X25519_HPKE_V1_FORMAT
+        items.append(CryptoMaterialItem(CRYPTO_MATERIAL_ID_HPKE, hpke_format, hpke))
     expires = in_an_hour() if deadline == "default" else deadline
     assert expires is None or isinstance(expires, datetime)
     register = bytes(REGISTER_SIZE)
@@ -357,13 +367,24 @@ def trust(ca: pki.Issued, tmp_path: Path) -> str:
 
 class EHBPServer:
     """A fake enclave speaking EHBP behind an ``httpx.MockTransport``: it opens sealed request bodies and seals
-    its responses, so a client's whole path through the sealing transport can be exercised in memory."""
+    its responses, so a client's whole path through the sealing transport can be exercised in memory. A ``hybrid``
+    server holds an MLKEM768-X25519 key, and any other an X25519 key. Each sealed request's encapsulated key is
+    recorded in ``encapsulated_keys``; the server opens it only with the suite of its own KEM, whose id the HPKE key
+    schedule binds, so that a body that opens was sealed with that KEM."""
 
-    def __init__(self) -> None:
-        self.private_key = x25519.X25519PrivateKey.generate()
-        raw = self.private_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-        self.public_key_hex = raw.hex()
-        self.suite = CipherSuite.new(KEMId.DHKEM_X25519_HKDF_SHA256, KDFId.HKDF_SHA256, AEADId.AES256_GCM)
+    def __init__(self, *, hybrid: bool = False) -> None:
+        self.private_key: KEMKeyInterface
+        if hybrid:
+            self.private_key = XWingPrivateKey(os.urandom(32))
+            self.public_key_hex = self.private_key.to_public_bytes().hex()
+            self.suite = CipherSuite(XWing(), KDF(KDFId.HKDF_SHA256, b""), AEAD(AEADId.AES256_GCM))
+        else:
+            x = x25519.X25519PrivateKey.generate()
+            raw = x.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+            self.private_key = KEMKey.from_pyca_cryptography_key(x)
+            self.public_key_hex = raw.hex()
+            self.suite = CipherSuite.new(KEMId.DHKEM_X25519_HKDF_SHA256, KDFId.HKDF_SHA256, AEADId.AES256_GCM)
+        self.encapsulated_keys: list[bytes] = []
         self.requests: list[httpx.Request] = []
         self.plaintexts: list[bytes] = []
         self.reply: Callable[[httpx.Request, bytes], tuple[int, bytes]] = lambda _, body: (200, b"echo:" + body)
@@ -385,9 +406,8 @@ class EHBPServer:
                 content=b'{"type":"urn:ietf:params:ehbp:error:key-config","title":"rotated"}',
             )
         enc = bytes.fromhex(enc_hex)
-        recipient = self.suite.create_recipient_context(
-            enc, KEMKey.from_pyca_cryptography_key(self.private_key), info=HPKE_REQUEST_INFO
-        )
+        self.encapsulated_keys.append(enc)
+        recipient = self.suite.create_recipient_context(enc, self.private_key, info=HPKE_REQUEST_INFO)
         plaintext = b"".join(recipient.open(frame, b"") for frame in _frames(request.read()))
         self.plaintexts.append(plaintext)
         exported = recipient.export(EXPORT_LABEL, EXPORT_LENGTH)
