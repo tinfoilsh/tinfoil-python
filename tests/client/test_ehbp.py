@@ -1,6 +1,7 @@
 """The sealing transport against a fake EHBP server: bodies are sealed and responses opened chunk by chunk,
 bodyless requests pass through, a key configuration mismatch is the peer lacking the key, and other protocol
-failures are attestation errors, whether detected before the body is handed over or while it is read."""
+failures are attestation errors, whether detected before the response is handed over, as a first chunk that
+does not open is, or while a later chunk of its body is read."""
 
 from __future__ import annotations
 
@@ -9,7 +10,7 @@ from collections.abc import AsyncIterator
 import httpx
 import pytest
 from ehbp import EHBPError
-from ehbp.protocol import ENCAPSULATED_KEY_HEADER, KEM_MLKEM768_X25519, KEM_X25519_HKDF_SHA256
+from ehbp.protocol import ENCAPSULATED_KEY_HEADER, KEM_MLKEM768_X25519, KEM_X25519_HKDF_SHA256, RESPONSE_NONCE_HEADER
 
 from tests.client.helpers import EHBPServer, requires_mlkem
 from tinfoil._ehbp import (
@@ -126,6 +127,51 @@ async def test_async_chunk_that_does_not_open_fails_the_read_as_an_attestation_e
             await collect(response.aiter_raw(), delivered)
     assert isinstance(err.value.__cause__, EHBPError)
     assert len(delivered) == 2
+
+
+def test_a_first_chunk_that_does_not_open_fails_the_call_as_an_attestation_error(server: EHBPServer) -> None:
+    """A response is handed over only once its first chunk opens (SPEC 5.3), so a damaged first chunk is reported
+    by the call that would return the response, even a streamed one, and the response is never seen."""
+    server.reply = lambda _, __: (200, b"data: one\n\ndata: two\n\n")
+    server.corrupt_chunk = 0
+    with (
+        httpx.Client(transport=sealing(server)) as client,
+        pytest.raises(AttestationError) as err,
+        client.stream("POST", "https://enclave.example/v1", content=b"x"),
+    ):
+        pytest.fail("a response whose first chunk does not open was handed over")
+    assert isinstance(err.value.__cause__, EHBPError)
+    assert not isinstance(err.value, EHBPError)
+
+
+@pytest.mark.asyncio
+async def test_async_first_chunk_that_does_not_open_fails_the_call_as_an_attestation_error(
+    server: EHBPServer,
+) -> None:
+    server.reply = lambda _, __: (200, b"data: one\n\ndata: two\n\n")
+    server.corrupt_chunk = 0
+    transport = AsyncSealingTransport(
+        server_identity(server.public_key_hex, KEY_X25519_HPKE_V1_FORMAT), inner=server.transport
+    )
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(AttestationError) as err:
+            async with client.stream("POST", "https://enclave.example/v1", content=b"x"):
+                pytest.fail("a response whose first chunk does not open was handed over")
+    assert isinstance(err.value.__cause__, EHBPError)
+
+
+def test_a_success_without_any_chunk_fails_the_call_as_an_attestation_error(server: EHBPServer) -> None:
+    """A success whose body ends before any chunk carries nothing authenticated, and is never handed over."""
+    nonce = {RESPONSE_NONCE_HEADER: "00" * 32}
+    inner = httpx.MockTransport(lambda _: httpx.Response(200, headers=nonce, content=b""))
+    transport = SealingTransport(server_identity(server.public_key_hex, KEY_X25519_HPKE_V1_FORMAT), inner=inner)
+    with (
+        httpx.Client(transport=transport) as client,
+        pytest.raises(AttestationError) as err,
+        client.stream("POST", "https://enclave.example/v1", content=b"x"),
+    ):
+        pytest.fail("a success without an authenticated chunk was handed over")
+    assert isinstance(err.value.__cause__, EHBPError)
 
 
 async def collect(chunks: AsyncIterator[bytes], into: list[bytes]) -> None:
