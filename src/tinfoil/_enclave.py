@@ -385,8 +385,9 @@ def is_fresh(verified: VerifiedFacts) -> bool:
 
 def validate_transport_keys(verified: VerifiedFacts) -> None:
     """Requires the keys a transport binds traffic to, under either transport: the TLS key, the HPKE key in either
-    HPKE key format, and the optional post-quantum HPKE key in the MLKEM768-X25519 format when the document carries
-    one. A missing TLS or HPKE key, or a key item in another format, is an AttestationError."""
+    HPKE key format when the document carries one, and the optional post-quantum HPKE key in the MLKEM768-X25519
+    format when the document carries one. A missing TLS key, or a key item in another format, is an
+    AttestationError; a missing HPKE key is one only under EHBP, which has nothing to seal to."""
     for item in verified.crypto_material:
         if item.id == CRYPTO_MATERIAL_ID_TLS and item.format != KEY_SPKI_FP_SHA256_V1_FORMAT:
             raise AttestationError(
@@ -402,8 +403,6 @@ def validate_transport_keys(verified: VerifiedFacts) -> None:
             raise AttestationError(
                 f'crypto_material item "{item.id}" has format "{item.format}", want an MLKEM768-X25519 HPKE key'
             )
-    if verified.hpke_public_key is None:
-        raise AttestationError(f'document endorses no "{CRYPTO_MATERIAL_ID_HPKE}" key')
 
 
 def retryable(err: TinfoilError) -> bool:

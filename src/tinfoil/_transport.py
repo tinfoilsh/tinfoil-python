@@ -213,17 +213,19 @@ def _tls_key(verified: VerifiedFacts) -> str:
 
 def _sealing_key(verified: VerifiedFacts) -> tuple[str, str] | None:
     """The attested HPKE key to seal to and its format: the ``hpke-pq`` key when the document carries one and the
-    platform implements MLKEM768-X25519, and the ``hpke`` key otherwise. None when that key is hybrid and the
+    platform implements MLKEM768-X25519, and the ``hpke`` key otherwise. A document without an ``hpke`` key is an
+    AttestationError, even when it carries an ``hpke-pq`` key. None when that key is hybrid and the
     platform can't seal to it. Where the platform has ML-KEM, the chosen key, if hybrid, is checked when it is
     loaded, and a failed check is an AttestationError: the choice never falls back to the other key. Without
     ML-KEM, no key is checked: the ``hpke-pq`` key is ignored, and a hybrid ``hpke`` key gives None."""
+    key, key_format = verified.hpke_public_key, verified.hpke_public_key_format
+    if key is None or key_format is None:
+        # Even with an hpke-pq key: the hpke key is what every EHBP client can fall back to.
+        raise AttestationError(NO_HPKE_KEY)
     hybrid = hybrid_kem_supported()
     pq_key = verified.hpke_pq_public_key
     if pq_key is not None and hybrid:
         return pq_key, KEY_MLKEM768_X25519_HPKE_V1_FORMAT
-    key, key_format = verified.hpke_public_key, verified.hpke_public_key_format
-    if key is None or key_format is None:
-        raise AttestationError(NO_HPKE_KEY)
     if key_format == KEY_MLKEM768_X25519_HPKE_V1_FORMAT and not hybrid:
         return None
     return key, key_format

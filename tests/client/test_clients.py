@@ -1596,15 +1596,16 @@ class TestHPKEPQItem:
         with pytest.raises(AttestationError, match=re.escape(message)):
             EnclaveHTTPClient("enclave.example", RepoPin("org/repo"), transport=transport)
 
-    @pytest.mark.parametrize("transport", [None, EHBP()], ids=["tls", "ehbp"])
     @pytest.mark.parametrize("with_pq", [False, True], ids=["tls-only", "hpke-pq-only"])
-    def test_a_document_without_an_hpke_item_is_an_attestation_error(
-        self, network: Network, transport: EHBP | None, with_pq: bool
-    ) -> None:
+    def test_a_document_without_an_hpke_item_fails_only_under_ehbp(self, network: Network, with_pq: bool) -> None:
         document = network.serve("enclave.example")
         items = tuple(item for item in document.crypto_material if item.id != "hpke")
         if with_pq:
             items += (CryptoMaterialItem(CRYPTO_MATERIAL_ID_HPKE_PQ, KEY_MLKEM768_X25519_HPKE_V1_FORMAT, "ff" * 1216),)
         network.documents["enclave.example"] = dataclasses.replace(document, crypto_material=items)
+        with EnclaveHTTPClient("enclave.example", RepoPin("org/repo")) as tls:
+            assert facts_of(tls.ensure_verified()).hpke_public_key is None, "the TLS transport needs no HPKE key"
+        network.requests = []
         with pytest.raises(AttestationError, match='endorses no "hpke" key'):
-            EnclaveHTTPClient("enclave.example", RepoPin("org/repo"), transport=transport)
+            EnclaveHTTPClient("enclave.example", RepoPin("org/repo"), transport=EHBP())
+        assert {r.url.path for r in network.requests} == {ATTESTATION_PATH}, "nothing but attestation is sent"
