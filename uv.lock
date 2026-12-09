@@ -962,12 +962,12 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cryptography", specifier = ">=42.0.0" },
+    { name = "cryptography", specifier = ">=48" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "openai", marker = "extra == 'openai'", specifier = ">=3.26.0" },
     { name = "rfc3161-client", specifier = ">=1.0.7" },
     { name = "sigstore-models", specifier = ">=0.0.6" },
-    { name = "tinfoil-ehbp", specifier = ">=0.6.0" },
+    { name = "tinfoil-ehbp", specifier = ">=0.7.2" },
 ]
 provides-extras = ["openai"]
 
@@ -982,16 +982,16 @@ dev = [
 
 [[package]]
 name = "tinfoil-ehbp"
-version = "0.6.0"
+version = "0.7.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
     { name = "httpx" },
     { name = "pyhpke" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b5/19/9fc2a288f1d707ae8ef4d7a4632f12e8e8fa543b2cb3330e04b3267a7aa5/tinfoil_ehbp-0.6.0.tar.gz", hash = "sha256:f300f8bbb900415e06ae57b659c037c747214b6e2b2e340a9c300f23c2feeb82", size = 24564, upload-time = "2026-11-18T01:57:02.317Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/38/e4/6aba844cd194e1e582a43b2d09ccfb602326da98f985fa9c2efcab681fc7/tinfoil_ehbp-0.7.2.tar.gz", hash = "sha256:86b601ceb9528817f6967d3b64f59d7bf5b9da0a6e8d045bc44299e8c404e599", size = 27634, upload-time = "2026-12-09T01:25:28.886Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/97/06/06caa7ff27ee32810aa375d85131a27b87ab1e5bb947de9dc37ee6e17b94/tinfoil_ehbp-0.6.0-py3-none-any.whl", hash = "sha256:c9e28c33f6059a7363315b79eaa87c01210f494abb91d7958a755bee1a134480", size = 19276, upload-time = "2026-11-18T01:57:01.043Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/9c/e9ea261da7f795d5638b0c68e097c83c4a1aa50810920e7896dcd79e2a42/tinfoil_ehbp-0.7.2-py3-none-any.whl", hash = "sha256:3ed1d6f2e855c85b97b056010c9984f7f2ea9c2d3c0ccdcb899da7041b5187dc", size = 21773, upload-time = "2026-12-09T01:25:27.778Z" },
 ]
 
 [[package]]
