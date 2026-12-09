@@ -21,7 +21,16 @@ from ehbp import ServerIdentity
 from ehbp.protocol import KEYS_MEDIA_TYPE, KEYS_PATH
 
 from tests import document_builder
-from tests.client.helpers import EHBPServer, facts_of, last_error, last_facts, report_of, response, verification
+from tests.client.helpers import (
+    EHBPServer,
+    facts_of,
+    last_error,
+    last_facts,
+    report_of,
+    requires_mlkem,
+    response,
+    verification,
+)
 from tinfoil import _cachesecret, _ehbp, _fetch, _router, _transport
 from tinfoil._chain import ENCLAVE_URL_HEADER
 from tinfoil._clients import (
@@ -1406,6 +1415,7 @@ class TestHPKEKeyFormats:
             assert client.http_client.post("https://enclave.example/v1/x", content=b"hi").content == b"echo:hi"
         assert [len(enc) for enc in network.ehbp.encapsulated_keys] == [32]
 
+    @requires_mlkem
     def test_hybrid_item_seals_with_mlkem768_x25519_without_consulting_discovery(self, network: Network) -> None:
         hybrid = self.serve_hybrid(network)
         with EnclaveHTTPClient("enclave.example", RepoPin("org/repo"), transport=EHBP()) as client:
@@ -1417,6 +1427,7 @@ class TestHPKEKeyFormats:
         assert hybrid.plaintexts == [b"hi"]
         assert all(r.url.path != KEYS_PATH for r in network.requests), "key discovery is not consulted"
 
+    @requires_mlkem
     @pytest.mark.asyncio
     async def test_async_hybrid_item_seals_with_mlkem768_x25519(self, network: Network) -> None:
         hybrid = self.serve_hybrid(network)
@@ -1437,6 +1448,7 @@ class TestHPKEKeyFormats:
         with pytest.raises(AttestationError, match=re.escape('"hpke" has format "https://example.com/key/v9"')):
             EnclaveHTTPClient("enclave.example", RepoPin("org/repo"), transport=transport)
 
+    @requires_mlkem
     def test_hybrid_key_failing_the_mlkem_check_is_an_attestation_error_and_nothing_is_sent(
         self, network: Network
     ) -> None:
@@ -1460,6 +1472,7 @@ class TestHPKEKeyFormats:
             "crypto_material"
         ]
 
+    @requires_mlkem
     def test_hybrid_item_without_mlkem768_x25519(self, network: Network, monkeypatch: pytest.MonkeyPatch) -> None:
         """Without ML-KEM, the document verifies and the TLS transport works; an EHBP request is a
         ConfigurationError, nothing is sent and the enclave isn't verified again."""

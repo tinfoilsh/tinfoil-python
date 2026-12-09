@@ -24,9 +24,7 @@ from tinfoil._types import DEFAULT_HTTP_TIMEOUT, OnVerificationAttempt, TimeoutT
 from tinfoil.verifier import (
     CRYPTO_MATERIAL_ID_HPKE,
     CRYPTO_MATERIAL_ID_TLS,
-    KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
     KEY_SPKI_FP_SHA256_V1_FORMAT,
-    KEY_X25519_HPKE_V1_FORMAT,
     ConfigTrust,
     Pin,
     Policy,
@@ -387,17 +385,17 @@ def is_fresh(verified: VerifiedFacts) -> bool:
 def validate_transport_keys(verified: VerifiedFacts) -> None:
     """Requires the keys a transport binds traffic to: the TLS key, and the HPKE key when the document endorses
     one, in either HPKE key format. A key item in another format is an AttestationError under either transport."""
-    _key_format(verified, CRYPTO_MATERIAL_ID_TLS, (KEY_SPKI_FP_SHA256_V1_FORMAT,))
+    for item in verified.crypto_material:
+        if item.id == CRYPTO_MATERIAL_ID_TLS and item.format != KEY_SPKI_FP_SHA256_V1_FORMAT:
+            raise AttestationError(
+                f'crypto_material item "{item.id}" has format "{item.format}", want "{KEY_SPKI_FP_SHA256_V1_FORMAT}"'
+            )
     if verified.tls_public_key_fp is None:
         raise AttestationError(f'document endorses no "{CRYPTO_MATERIAL_ID_TLS}" key')
-    _key_format(verified, CRYPTO_MATERIAL_ID_HPKE, (KEY_X25519_HPKE_V1_FORMAT, KEY_MLKEM768_X25519_HPKE_V1_FORMAT))
-
-
-def _key_format(verified: VerifiedFacts, item_id: str, item_formats: tuple[str, ...]) -> None:
     for item in verified.crypto_material:
-        if item.id == item_id and item.format not in item_formats:
-            want = " or ".join(f'"{f}"' for f in item_formats)
-            raise AttestationError(f'crypto_material item "{item_id}" has format "{item.format}", want {want}')
+        # The verifier decides which formats carry an HPKE key: hpke_public_key is the item in one of them.
+        if item.id == CRYPTO_MATERIAL_ID_HPKE and verified.hpke_public_key is None:
+            raise AttestationError(f'crypto_material item "{item.id}" has format "{item.format}", want an HPKE key')
 
 
 def retryable(err: TinfoilError) -> bool:

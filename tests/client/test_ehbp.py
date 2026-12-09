@@ -11,7 +11,7 @@ import pytest
 from ehbp import EHBPError
 from ehbp.protocol import ENCAPSULATED_KEY_HEADER, KEM_MLKEM768_X25519, KEM_X25519_HKDF_SHA256
 
-from tests.client.helpers import EHBPServer
+from tests.client.helpers import EHBPServer, requires_mlkem
 from tinfoil._ehbp import (
     EHBP_TUNNEL,
     NO_HYBRID_KEM,
@@ -175,10 +175,16 @@ def invalid_mlkem_key(server: EHBPServer) -> str:
 @pytest.mark.parametrize(
     ("hybrid", "key_format", "kem_id", "enc_size"),
     [
-        (False, KEY_X25519_HPKE_V1_FORMAT, KEM_X25519_HKDF_SHA256, 32),
-        (True, KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEM_MLKEM768_X25519, 1120),
+        pytest.param(False, KEY_X25519_HPKE_V1_FORMAT, KEM_X25519_HKDF_SHA256, 32, id="x25519"),
+        pytest.param(
+            True,
+            KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+            KEM_MLKEM768_X25519,
+            1120,
+            id="mlkem768-x25519",
+            marks=requires_mlkem,
+        ),
     ],
-    ids=["x25519", "mlkem768-x25519"],
 )
 def test_bodies_are_sealed_with_the_kem_that_the_format_names(
     hybrid: bool, key_format: str, kem_id: int, enc_size: int
@@ -192,6 +198,7 @@ def test_bodies_are_sealed_with_the_kem_that_the_format_names(
     assert [len(enc) for enc in server.encapsulated_keys] == [enc_size]
 
 
+@requires_mlkem
 def test_a_key_that_does_not_match_its_format_is_an_attestation_error() -> None:
     x25519_key = EHBPServer().public_key_hex
     hybrid_key = EHBPServer(hybrid=True).public_key_hex
@@ -203,6 +210,7 @@ def test_a_key_that_does_not_match_its_format_is_an_attestation_error() -> None:
         server_identity(x25519_key, "https://example.com/key/v9")
 
 
+@requires_mlkem
 def test_a_hybrid_key_that_fails_the_mlkem_check_is_an_attestation_error() -> None:
     with pytest.raises(AttestationError, match="HPKE public key"):
         server_identity(invalid_mlkem_key(EHBPServer(hybrid=True)), KEY_MLKEM768_X25519_HPKE_V1_FORMAT)

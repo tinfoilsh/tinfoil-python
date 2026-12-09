@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
+import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import x25519
@@ -36,6 +37,7 @@ from pyhpke.kdf import KDF
 from pyhpke.kem_key_interface import KEMKeyInterface
 
 from tests import pki
+from tinfoil._ehbp import hybrid_kem_supported
 from tinfoil._enclave import Enclave
 from tinfoil._errors import TinfoilError
 from tinfoil._transport import AsyncAttestedTransport, AttestedTransport
@@ -61,6 +63,10 @@ from tinfoil.verifier import (
 )
 
 HOST = "enclave.example"
+requires_mlkem = pytest.mark.skipif(
+    not hybrid_kem_supported(), reason="the OpenSSL that cryptography uses lacks ML-KEM, which a hybrid key needs"
+)
+"""Marks a test that builds or seals to an MLKEM768-X25519 key."""
 HPKE_KEY = "01" * 32
 Handler = Callable[[httpx.Request], httpx.Response]
 
