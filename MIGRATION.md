@@ -4,7 +4,7 @@ The client verifies enclaves with version 3 of Tinfoil's attestation format, thr
 
 ## From 0.16.0
 
-A document may now carry an optional `hpke-pq` item, an MLKEM768-X25519 key, which `VerifiedFacts.hpke_pq_public_key` returns and whose fingerprint the report shows as `hpke_pq_public_key_fp`. The EHBP transport seals to it in preference to the `hpke` key wherever `cryptography` has ML-KEM. An `hpke-pq` item in any other format is an `AttestationError`.
+A document may now carry an optional `hpke-pq` item, an MLKEM768-X25519 key, which `VerifiedFacts.hpke_pq_public_key` returns and whose fingerprint the report shows as `hpke_pq_public_key_fp`. The EHBP transport seals to it in preference to the `hpke` key wherever `cryptography` has ML-KEM, but it still requires the `hpke` item, so that a document with only an `hpke-pq` key is an `AttestationError` under EHBP; the TLS transport needs neither. An `hpke-pq` item in any other format is an `AttestationError` under either transport.
 
 ## From 0.16.0rc5
 
