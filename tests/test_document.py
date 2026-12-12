@@ -677,7 +677,7 @@ def test_nonce_and_timestamped_documents_do_not_pass_for_each_other() -> None:
     with pytest.raises(doc.DocumentError, match=r"document carries no challenge\.issued_at"):
         doc.parse_timestamped(challenged_bytes)
 
-    # Relabelled as the other kind, each still carries its own REPORT_DATA.
+    # Relabeled as the other kind, each still carries its own REPORT_DATA.
     as_timestamped = {**timestamped["challenge"], "report_data": challenged["challenge"]["report_data"]}
     with pytest.raises(doc.DocumentError, match="challenge report_data does not match the recomputed value"):
         doc.parse_timestamped(builder.encode({**challenged, "challenge": as_timestamped}))
