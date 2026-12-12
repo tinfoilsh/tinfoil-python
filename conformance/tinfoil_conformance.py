@@ -95,6 +95,7 @@ STAGE_AUTHENTICATE_QUOTE = "v3-authenticate-quote"
 STAGE_AUTHENTICATE_APPROVAL = "v3-authenticate-approval"
 STAGE_VERIFY_TIMESTAMP = "v3-verify-timestamp"
 STAGE_AUTHENTICATE_CONTAINERS = "v3-authenticate-containers"
+STAGE_CHECK_TIMESTAMPED_ENVELOPE = "v3-check-timestamped-envelope"
 STAGE_LIVE_VERIFY = "live-verify"
 STAGE_CAPTURE = "capture"
 
@@ -109,6 +110,7 @@ ALL_STAGES = (
     STAGE_AUTHENTICATE_APPROVAL,
     STAGE_VERIFY_TIMESTAMP,
     STAGE_AUTHENTICATE_CONTAINERS,
+    STAGE_CHECK_TIMESTAMPED_ENVELOPE,
 )
 STAGES_SUPPORTED: tuple[str, ...] = (
     STAGE_VERIFY,
@@ -119,6 +121,7 @@ STAGES_SUPPORTED: tuple[str, ...] = (
     STAGE_AUTHENTICATE_APPROVAL,
     STAGE_VERIFY_TIMESTAMP,
     STAGE_AUTHENTICATE_CONTAINERS,
+    STAGE_CHECK_TIMESTAMPED_ENVELOPE,
 )
 
 # The measurement types of the wire contract.
@@ -370,6 +373,8 @@ def _run_stage(stage: str, raw: Any) -> Result:
         return _verify_timestamp(decoded)
     if stage == STAGE_AUTHENTICATE_CONTAINERS:
         return _authenticate_containers(decoded)
+    if stage == STAGE_CHECK_TIMESTAMPED_ENVELOPE:
+        return _check_timestamped_envelope(decoded)
     return _unsupported(stage)
 
 
@@ -631,6 +636,20 @@ def _check_envelope(decoded: Input) -> Result:
     except (document.DocumentError, document.InvalidInputError):
         return _rejected(STAGE_CHECK_ENVELOPE, ENVELOPE_REJECTED)
     return Result({"stage": STAGE_CHECK_ENVELOPE, "accepted": True}, EXIT_ACCEPTED)
+
+
+def _check_timestamped_envelope(decoded: Input) -> Result:
+    """``_check_envelope`` for a timestamped document: no nonce is read, and an accept carries the document's time."""
+    if not _injected_sigstore_root_parses(decoded):
+        return _malformed(STAGE_CHECK_TIMESTAMPED_ENVELOPE)
+    try:
+        issued_at = document.parse_timestamped(decoded.document or b"").issued_at()
+    except document.DocumentError:
+        issued_at = None
+    if issued_at is None:
+        return _rejected(STAGE_CHECK_TIMESTAMPED_ENVELOPE, ENVELOPE_REJECTED)
+    outputs = {"timestamp": datetime.fromtimestamp(issued_at, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    return Result({"stage": STAGE_CHECK_TIMESTAMPED_ENVELOPE, "accepted": True, "outputs": outputs}, EXIT_ACCEPTED)
 
 
 def _verify_timestamp(decoded: Input) -> Result:
