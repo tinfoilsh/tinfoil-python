@@ -44,7 +44,7 @@ import sys
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 from urllib.parse import urlsplit
@@ -648,7 +648,9 @@ def _check_timestamped_envelope(decoded: Input) -> Result:
         issued_at = None
     if issued_at is None:
         return _rejected(STAGE_CHECK_TIMESTAMPED_ENVELOPE, ENVELOPE_REJECTED)
-    outputs = {"timestamp": datetime.fromtimestamp(issued_at, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    # Added to the epoch: the platform's own conversion does not reach year 9999 everywhere.
+    issued = datetime.fromtimestamp(0, UTC) + timedelta(seconds=issued_at)
+    outputs = {"timestamp": issued.strftime("%Y-%m-%dT%H:%M:%SZ")}
     return Result({"stage": STAGE_CHECK_TIMESTAMPED_ENVELOPE, "accepted": True, "outputs": outputs}, EXIT_ACCEPTED)
 
 
