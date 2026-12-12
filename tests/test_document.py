@@ -117,7 +117,7 @@ def test_rejects_unknown_top_level_members() -> None:
 def test_rejects_unknown_algorithm() -> None:
     nonce = builder.test_nonce()
     _, doc_bytes = builder.build(nonce)
-    tampered = doc_bytes.replace(doc.REPORT_DATA_V1_ALGORITHM.encode(), b"https://tinfoil.sh/report-data/v2", 1)
+    tampered = doc_bytes.replace(doc.REPORT_DATA_V1_ALGORITHM.encode(), b"https://tinfoil.sh/report-data/v9", 1)
     with pytest.raises(doc.DocumentError, match="report_data_algorithm"):
         doc.parse(tampered, nonce)
 
@@ -639,3 +639,99 @@ def test_known_hpke_key_formats_have_an_exact_size(key_format: str, size: int, a
 
 def _want(key_format: str) -> int:
     return 1216 if key_format == doc.KEY_MLKEM768_X25519_HPKE_V1_FORMAT else 32
+
+
+ISSUED_AT = 1797037323
+"""2026-12-12T01:02:03Z."""
+ISSUED_AT_HEX = "000000006b1c9d0b"
+LATER_HEX = "000000006b1c9d0c"
+
+
+def test_timestamped_round_trip() -> None:
+    raw, doc_bytes = builder.build_timestamped(ISSUED_AT)
+    assert raw["challenge"] == {
+        "issued_at": ISSUED_AT_HEX,
+        "report_data": raw["challenge"]["report_data"],
+        "report_data_algorithm": "https://tinfoil.sh/report-data/v2",
+    }
+
+    parsed = doc.parse_timestamped(doc_bytes)
+    assert parsed.issued_at() == ISSUED_AT
+    report_data = parsed.expected_report_data()
+    assert report_data is not None
+    assert report_data.hex() == raw["challenge"]["report_data"]
+    assert doc.decode_unbound(doc_bytes).issued_at() is None, "a document that was not bound carries no time"
+
+
+def test_nonce_and_timestamped_documents_do_not_pass_for_each_other() -> None:
+    timestamped, timestamped_bytes = builder.build_timestamped(ISSUED_AT)
+    # A nonce document for the very bytes that stand for the time.
+    nonce = doc.timestamp_nonce(ISSUED_AT)
+    assert nonce == bytes(24) + bytes.fromhex(ISSUED_AT_HEX)
+    challenged, challenged_bytes = builder.build(nonce)
+    assert timestamped["challenge"]["report_data"] != challenged["challenge"]["report_data"]
+    assert doc.parse(challenged_bytes, nonce).issued_at() is None
+
+    with pytest.raises(doc.DocumentError, match="a timestamped document answers no nonce"):
+        doc.parse(timestamped_bytes, nonce)
+    with pytest.raises(doc.DocumentError, match=r"document carries no challenge\.issued_at"):
+        doc.parse_timestamped(challenged_bytes)
+
+    # Relabelled as the other kind, each still carries its own REPORT_DATA.
+    as_timestamped = {**timestamped["challenge"], "report_data": challenged["challenge"]["report_data"]}
+    with pytest.raises(doc.DocumentError, match="challenge report_data does not match the recomputed value"):
+        doc.parse_timestamped(builder.encode({**challenged, "challenge": as_timestamped}))
+    as_challenged = {**challenged["challenge"], "report_data": timestamped["challenge"]["report_data"]}
+    with pytest.raises(doc.DocumentError, match="challenge report_data does not match the recomputed value"):
+        doc.parse(builder.encode({**timestamped, "challenge": as_challenged}), nonce)
+
+    for issued_at in (ISSUED_AT_HEX, "", None):
+        with_time = {**challenged["challenge"], "issued_at": issued_at}
+        with pytest.raises(doc.DocumentError, match=r"challenge\.issued_at needs"):
+            doc.parse(builder.encode({**challenged, "challenge": with_time}), nonce)
+
+
+@pytest.mark.parametrize(
+    ("edit", "message"),
+    [
+        (lambda c: {**c, "issued_at": LATER_HEX}, "challenge report_data does not match the recomputed value"),
+        (lambda c: {k: v for k, v in c.items() if k != "issued_at"}, r"challenge\.issued_at must be 8 bytes, got 0"),
+        (lambda c: {**c, "issued_at": LATER_HEX[2:]}, r"challenge\.issued_at must be 8 bytes, got 7"),
+        (lambda c: {**c, "issued_at": LATER_HEX.upper()}, r"challenge\.issued_at is not lowercase hex"),
+        (lambda c: {**c, "issued_at": ISSUED_AT}, "cannot unmarshal JSON number into string"),
+        (lambda c: {**c, "issued_at": True}, "cannot unmarshal JSON boolean into string"),
+        (lambda c: {**c, "issued_at": None}, r"challenge\.issued_at must be 8 bytes, got 0"),
+        (lambda c: {**c, "nonce": builder.test_nonce().hex()}, r"takes no challenge\.nonce"),
+        (lambda c: {**c, "nonce": ""}, r"takes no challenge\.nonce"),
+        (lambda c: {**c, "nonce": None}, r"takes no challenge\.nonce"),
+        (lambda c: {**c, "report_data_algorithm": doc.REPORT_DATA_V1_ALGORITHM}, r"challenge\.issued_at needs"),
+    ],
+    ids=[
+        "another time",
+        "no time",
+        "a short time",
+        "uppercase hex",
+        "a number",
+        "a boolean",
+        "null",
+        "a nonce as well",
+        "an empty nonce as well",
+        "a null nonce as well",
+        "the nonce algorithm",
+    ],
+)
+def test_parse_timestamped_rejects_a_changed_challenge(edit: Any, message: str) -> None:
+    raw, _ = builder.build_timestamped(ISSUED_AT)
+    raw["challenge"] = edit(raw["challenge"])
+    with pytest.raises(doc.DocumentError, match=message):
+        doc.parse_timestamped(builder.encode(raw))
+
+
+def test_parse_timestamped_bounds_the_time() -> None:
+    """The latest time is the last second of year 9999."""
+    raw, doc_bytes = builder.build_timestamped(253402300799)
+    assert raw["challenge"]["issued_at"] == "0000003afff4417f"
+    assert doc.parse_timestamped(doc_bytes).issued_at() == 253402300799
+    for issued_at in ("0000003afff44180", "001fffffffffffff", "0020000000000000", "ffffffffffffffff"):
+        with pytest.raises(doc.DocumentError, match=r"challenge\.issued_at is out of range"):
+            doc.parse_timestamped(builder.build_timestamped(int(issued_at, 16))[1])
