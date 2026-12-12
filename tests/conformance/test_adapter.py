@@ -90,7 +90,13 @@ def test_malformed_input_is_reported_first(raw: Any) -> None:
 
 
 @pytest.mark.parametrize(
-    "stage", [adapter.STAGE_VERIFY, adapter.STAGE_CHECK_ENVELOPE, adapter.STAGE_AUTHENTICATE_QUOTE]
+    "stage",
+    [
+        adapter.STAGE_VERIFY,
+        adapter.STAGE_CHECK_ENVELOPE,
+        adapter.STAGE_AUTHENTICATE_QUOTE,
+        adapter.STAGE_CHECK_TIMESTAMPED_ENVELOPE,
+    ],
 )
 def test_document_stages_treat_an_unparseable_sigstore_root_as_malformed(stage: str) -> None:
     # "e30=" is "{}": well-formed base64 and JSON that is not a trusted-root document.
@@ -696,3 +702,31 @@ def test_verify_timestamp_stage_uses_the_approval_window() -> None:
         adapter.run(adapter.STAGE_VERIFY_TIMESTAMP, {**raw(world.now), "verification_time_unix": 0}).exit_code
         == adapter.EXIT_MALFORMED
     )
+
+
+def test_check_timestamped_envelope_stage() -> None:
+    from tests import document_builder
+
+    stage = adapter.STAGE_CHECK_TIMESTAMPED_ENVELOPE
+    issued_at = 1797037323
+    _, timestamped = document_builder.build_timestamped(issued_at)
+    raw = {"schema_version": "1", "document_b64": _b64(timestamped), "repo": "tinfoilsh/confidential-model-router"}
+    result = adapter.run(stage, raw)
+    assert result.exit_code == adapter.EXIT_ACCEPTED, result.output
+    assert result.output == {"stage": stage, "accepted": True, "outputs": {"timestamp": "2026-12-12T01:02:03Z"}}
+    _, latest = document_builder.build_timestamped(253402300799)
+    result = adapter.run(stage, {**raw, "document_b64": _b64(latest)})
+    assert result.output == {"stage": stage, "accepted": True, "outputs": {"timestamp": "9999-12-31T23:59:59Z"}}
+
+    # The stages that answer a nonce, the whole verifier among them, reject it even for the bytes of its time.
+    time32 = bytes(24) + issued_at.to_bytes(8, "big")
+    for nonce_stage in (adapter.STAGE_VERIFY, adapter.STAGE_CHECK_ENVELOPE):
+        result = adapter.run(nonce_stage, {**raw, "nonce_hex": time32.hex()})
+        assert result.exit_code == adapter.EXIT_REJECTED
+        assert result.output["rejection"] == {"code": "ENVELOPE_REJECTED"}
+
+    _, challenged = document_builder.build(time32)
+    for document in (challenged, b""):
+        result = adapter.run(stage, {**raw, "document_b64": _b64(document), "nonce_hex": time32.hex()})
+        assert result.exit_code == adapter.EXIT_REJECTED
+        assert result.output == {"stage": stage, "accepted": False, "rejection": {"code": "ENVELOPE_REJECTED"}}
