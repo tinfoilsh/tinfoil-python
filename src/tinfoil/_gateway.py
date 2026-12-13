@@ -3,10 +3,11 @@
 The gateway is an HTTP origin that authenticates the API key, selects a
 replica and copies bytes. It is not attested and holds no HPKE key, so the
 routing inputs travel in plaintext headers: ``X-Tinfoil-Model`` names the
-model, ``X-Tinfoil-Cache-Prefix`` keys the prompt head so that a conversation
-stays on one replica, and ``X-Tinfoil-Seal`` names the enclave the body was
-sealed to. A ``412`` naming another enclave is a seal redirect: the named
-host is verified and the request re-sealed to it.
+model, ``X-Tinfoil-Cache-Prefix`` keys what Tinfoil's inference router keys a
+request on, so that a conversation stays on one replica, and
+``X-Tinfoil-Seal`` names the enclave the body was sealed to. A ``412`` naming
+another enclave is a seal redirect: the named host is verified and the request
+re-sealed to it.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import email.policy
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import threading
 import time
@@ -98,7 +100,19 @@ MAX_MULTIPART_BODY_SIZE = 64 << 20
 
 # The engine's cache salt is derived here: no router sits between a gateway client and the engine.
 CACHE_SALT_DOMAIN_TAG = b"tinfoil/client-cache-salt/v2"
-CACHE_ROUTE_DOMAIN_TAG = b"tinfoil/client-cache-route/v2"
+CACHE_ROUTE_DOMAIN_TAG = b"tinfoil/client-cache-route/v3"
+
+PREFIX_WINDOW_BYTES = 1024
+MIN_PREFIX_PROMPT_BYTES = 4096
+"""A cache prefix covers what the model router keys a request on, under the router's bounds, so that a gateway keeps
+together the requests that a router keeps together: the ``prompt_cache_key``, and the tools, the system message and
+the first user message within ``PREFIX_WINDOW_BYTES`` between the three. As with the router, only a prompt of at
+least ``MIN_PREFIX_PROMPT_BYTES``, or a request with a ``prompt_cache_key``, has one."""
+PROMPT_CACHE_KEY_FIELD = "prompt_cache_key"
+CHAT_COMPLETIONS_PATH = "/chat/completions"
+COMPLETIONS_PATH = "/completions"
+RESPONSES_PATH = "/responses"
+LENGTH_PREFIX_BYTES = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -400,38 +414,151 @@ def cache_salt(secret: str, api_key: str) -> str:
     return base64.urlsafe_b64encode(_hkdf(secret, api_key, CACHE_SALT_DOMAIN_TAG)).rstrip(b"=").decode()
 
 
-def cache_prefix(secret: str, api_key: str, head: bytes) -> str:
-    """The routing prefix for the prompt ``head`` under ``secret`` and ``api_key``: lowercase hex HMAC."""
+def cache_prefix(secret: str, api_key: str, keyed: bytes) -> str:
+    """The routing prefix for ``keyed``, a request's ``prefix_input``, under ``secret`` and ``api_key``: lowercase
+    hex HMAC."""
     key = _hkdf(secret, api_key, CACHE_ROUTE_DOMAIN_TAG)
-    return hmac.new(key, head, hashlib.sha256).hexdigest()
+    return hmac.new(key, keyed, hashlib.sha256).hexdigest()
 
 
-def prompt_head(members: Mapping[str, _cachesecret.Member], text: str) -> str | None:
-    """The JSON text of the prompt head, which later turns of a conversation share: a non-empty string
-    ``instructions``, otherwise the first element of the first of ``messages``, ``input`` or ``prompt`` that is
-    present and not null, or the value itself when it is not an array. Empty arrays are skipped."""
-    instructions = members.get("instructions")
-    if instructions is not None:
-        raw = text[instructions.value_start : instructions.value_end]
-        if raw.startswith('"') and json.loads(raw) != "":
-            return raw
-    for name in ("messages", "input", "prompt"):
+@dataclass(frozen=True, slots=True)
+class _Number:
+    """A JSON number as the body writes it, so that a prefix does not depend on how a language prints a float."""
+
+    token: str
+
+
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+"""A surrogate that a decoded JSON string still holds: one that ``\\u`` spelled without its pair."""
+_REPLACEMENT_CHARACTER = "\ufffd"
+
+
+def _utf8(text: str) -> bytes:
+    """``text`` in UTF-8. A lone surrogate, which a JSON string can spell and UTF-8 cannot encode, becomes the
+    replacement character."""
+    try:
+        return text.encode()
+    except UnicodeEncodeError:
+        return _LONE_SURROGATE.sub(_REPLACEMENT_CHARACTER, text).encode()
+
+
+def _length_prefixed(content: bytes) -> bytes:
+    """``content`` behind its length as a big-endian 32-bit integer."""
+    return len(content).to_bytes(LENGTH_PREFIX_BYTES, "big") + content
+
+
+def prefix_input(path: str, members: Mapping[str, _cachesecret.Member], text: str) -> bytes | None:
+    """The bytes that the cache prefix of a request to ``path`` is the HMAC of, and None for a request that carries
+    no prefix. ``members`` are the top-level members of the body ``text``. The input is the ``prompt_cache_key``,
+    then the tools, the system message and the first user message as ``_flattened`` renders them into one window of
+    ``PREFIX_WINDOW_BYTES``, each of the four behind its length. A member that is absent, null or nested deeper
+    than the decoder reads is missing."""
+
+    def value(name: str) -> object:
         member = members.get(name)
         if member is None:
-            continue
-        raw = text[member.value_start : member.value_end]
-        if raw == "null":
-            continue
-        if not raw.startswith("["):
-            return raw
-        if json.loads(raw) == []:
-            continue
-        start = 1
-        while raw[start] in " \t\n\r":
-            start += 1
-        _, end = json.JSONDecoder().raw_decode(raw, start)
-        return raw[start:end]
+            return None
+        try:
+            return json.loads(text[member.value_start : member.value_end], parse_int=_Number, parse_float=_Number)
+        except RecursionError:
+            return None
+
+    key = value(PROMPT_CACHE_KEY_FIELD)
+    if not isinstance(key, str):
+        key = ""
+    tools = value("tools")
+    system: object = None
+    user: object = None
+    prompt_bytes = _string_bytes(tools)
+    if path.endswith(CHAT_COMPLETIONS_PATH):
+        messages = value("messages")
+        if isinstance(messages, list):
+            # Clients use either role for the system prompt.
+            system = _first_content(messages, ("system", "developer"))
+            user = _first_content(messages, ("user",))
+        prompt_bytes += _content_bytes(messages)
+    elif path.endswith(COMPLETIONS_PATH):
+        user = value("prompt")
+        prompt_bytes += _string_bytes(user)
+    elif path.endswith(RESPONSES_PATH):
+        system = value("instructions")
+        given = value("input")
+        if isinstance(given, str):
+            user = given
+        elif isinstance(given, list):
+            user = _first_content(given, ("user",))
+        prompt_bytes += _string_bytes(system) + _content_bytes(given)
+    if not key and (prompt_bytes < MIN_PREFIX_PROMPT_BYTES or (tools is None and system is None and user is None)):
+        return None
+    keyed = bytearray(_length_prefixed(_utf8(key)))
+    room = PREFIX_WINDOW_BYTES
+    for covered in (tools, system, user):
+        flat = _flattened(covered, room)
+        room -= len(flat)
+        keyed += _length_prefixed(flat)
+    return bytes(keyed)
+
+
+def _first_content(messages: list[object], roles: tuple[str, ...]) -> object:
+    """The content of the first message whose role is one of ``roles``, or None."""
+    for message in messages:
+        if isinstance(message, dict) and message.get("role") in roles:
+            return message.get("content")
     return None
+
+
+def _content_bytes(messages: object) -> int:
+    """``_string_bytes`` summed over the content of each message of a list, and of any other value itself."""
+    if not isinstance(messages, list):
+        return _string_bytes(messages)
+    return sum(_string_bytes(message.get("content")) for message in messages if isinstance(message, dict))
+
+
+def _string_bytes(value: object) -> int:
+    """The UTF-8 bytes of the strings reachable from ``value``, a decoded JSON value. Member names, numbers,
+    booleans and null count nothing. The values still to visit are kept on an explicit stack, so that depth never
+    consumes the call stack."""
+    total = 0
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            total += len(_utf8(item))
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, dict):
+            pending.extend(item.values())
+    return total
+
+
+def _flattened(value: object, room: int) -> bytes:
+    """``value``, a decoded JSON value, rendered into at most ``room`` bytes that depend on nothing but the value:
+    object members in the byte order of their names, and every name and scalar behind its length, so that no
+    boundary can shift. A number is its token in the body, and a missing value renders as nothing. A frame is
+    written only while more than its length's bytes remain, and its content is cut to the bytes that remain after
+    its length, which is the length of the content kept: what lies past ``room`` changes nothing, so a prompt
+    that grows keeps its prefix."""
+    flat = bytearray()
+    # Encoded names and scalars wait here as bytes, which no decoded JSON value is.
+    pending = [value]
+    while pending and room - len(flat) > LENGTH_PREFIX_BYTES:
+        item = pending.pop()
+        if isinstance(item, bytes):
+            flat += _length_prefixed(item[: room - len(flat) - LENGTH_PREFIX_BYTES])
+        elif isinstance(item, bool):
+            pending.append(b"true" if item else b"false")
+        elif isinstance(item, str):
+            pending.append(_utf8(item))
+        elif isinstance(item, _Number):
+            pending.append(item.token.encode())
+        elif isinstance(item, list):
+            pending.extend(reversed(item))
+        elif isinstance(item, dict):
+            named = sorted(((_utf8(name), member) for name, member in item.items()), key=lambda pair: pair[0])
+            for name, member in reversed(named):
+                pending.append(member)
+                pending.append(name)
+    return bytes(flat)
 
 
 def _media_type(content_type: str) -> tuple[str, dict[str, str]]:
@@ -485,13 +612,16 @@ def prepare(method: str, path: str, headers: httpx.Headers, content: bytes | Non
             if raw.startswith('"') and json.loads(raw) != "":
                 headers[MODEL_HEADER] = json.loads(raw)
         if _cachesecret.path_eligible(method, path):
-            body = scope_cache(headers, scanned, text, secret)
+            body = scope_cache(headers, path, scanned, text, secret)
     return Prepared(headers, body)
 
 
-def scope_cache(headers: httpx.Headers, members: list[_cachesecret.Member], text: str, client_secret: str) -> bytes:
+def scope_cache(
+    headers: httpx.Headers, path: str, members: list[_cachesecret.Member], text: str, client_secret: str
+) -> bytes:
     """The body with the secret replaced by the derived ``cache_salt``, and the headers with the derived cache
-    prefix. The secret is the body's non-empty string ``user_cache_secret``, otherwise ``client_secret``; with
+    prefix of a request to ``path``, or without one when the request carries none. The secret is the body's
+    non-empty string ``user_cache_secret``, otherwise ``client_secret``; with
     neither, nothing changes. The secret itself never leaves the client. Only the two members are spliced: the
     ``user_cache_secret`` member is cut out and the ``cache_salt`` value replaced, or the member appended, so
     every other byte the caller sent, its whitespace, key order and number spelling included, is forwarded as
@@ -509,9 +639,9 @@ def scope_cache(headers: httpx.Headers, members: list[_cachesecret.Member], text
     api_key = bearer_credential(headers.get("Authorization", ""))
     salt = cache_salt(secret, api_key)
     headers.pop(CACHE_PREFIX_HEADER, None)
-    head = prompt_head(by_key, text)
-    if head is not None:
-        headers[CACHE_PREFIX_HEADER] = cache_prefix(secret, api_key, head.encode())
+    keyed = prefix_input(path, by_key, text)
+    if keyed is not None:
+        headers[CACHE_PREFIX_HEADER] = cache_prefix(secret, api_key, keyed)
     edits: list[tuple[int, int, str]] = []
     if field is not None:
         edits.append(_removal(members, members.index(field)))
@@ -1339,8 +1469,8 @@ __all__ = [
     "fetch_catalog_async",
     "multipart_model",
     "parse_catalog",
+    "prefix_input",
     "prepare",
-    "prompt_head",
     "rank",
     "scope_cache",
 ]

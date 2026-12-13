@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import hmac
 import json
 import threading
 import time
@@ -16,6 +18,8 @@ from datetime import timedelta
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from tests.client.helpers import Recorder, facts_of, report_of, response, verification
 from tinfoil import _cachesecret, _fetch, _gateway
@@ -43,8 +47,8 @@ from tinfoil._gateway import (
     fetch_catalog,
     multipart_model,
     parse_catalog,
+    prefix_input,
     prepare,
-    prompt_head,
     rank,
     replica_chain,
 )
@@ -56,9 +60,19 @@ from tinfoil.verifier import EndorsedArtifacts, Pin, Policy, VerificationReport
 MODEL = "test-model"
 PINS = {MODEL: ModelPin(project="tinfoil-inference/test")}
 INITIAL = "initial.example"
-SPEC_BODY = b'{"model":"test-model","messages":[{"role":"user","content":"hello"}]}'
+# The vector of the client specification. Its prompt_cache_key lets a prompt under the floor carry its prefix.
+SPEC_BODY = b'{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}]}'
 SPEC_SALT = "DpKycpNLBpMrAyjpNCVBx66rSpZVwsZJPz5Ty66bBy8"
-SPEC_PREFIX = "ede1ce81b1779c5d9431ab8d3a073b06a8507da5cc3178ff385c13cef8ff02f6"
+SPEC_PREFIX = "bb740d0959bbedefd64313c549e35475238b35a15920b0e05745a5e7a1895ec0"
+SPEC_SECRET = "test-secret"
+SPEC_AUTHORIZATION = "Bearer test-api-key"
+CHAT_PATH = "/v1/chat/completions"
+# The client specification's bounds of a cache prefix: the window that the covered fields share, and the prompt
+# size from which a request without a prompt_cache_key has a prefix.
+PREFIX_WINDOW_BYTES = 1024
+MIN_PREFIX_PROMPT_BYTES = 4096
+LONG = "x" * MIN_PREFIX_PROMPT_BYTES
+"""A prompt at the floor, so that a request that carries it has a cache prefix."""
 
 Connect = Callable[[str], httpx.BaseTransport]
 
@@ -134,6 +148,33 @@ def seal_mismatch(host: str) -> httpx.Response:
 
 def fixed_response(status: int, body: bytes = b"") -> Callable[[httpx.Request], httpx.Response]:
     return lambda _: response(status, body)
+
+
+def lp(content: bytes | str) -> bytes:
+    """``content`` behind its length in four big-endian bytes, as the client specification's ``lp`` writes it."""
+    raw = content.encode() if isinstance(content, str) else content
+    return len(raw).to_bytes(4, "big") + raw
+
+
+def prefix_input_of(text: str, path: str = CHAT_PATH) -> bytes | None:
+    """The bytes that the cache prefix of a request with the body ``text`` to ``path`` is the HMAC of."""
+    members = _cachesecret.scan_object(text)
+    assert members is not None
+    return prefix_input(path, {member.key: member for member in members}, text)
+
+
+def cache_scope(
+    path: str, body: str, *, secret: str = SPEC_SECRET, authorization: str = SPEC_AUTHORIZATION
+) -> tuple[str, str]:
+    """The cache salt, and the cache prefix or "" without one, of a request with ``body`` to ``path``."""
+    headers = httpx.Headers({"Content-Type": "application/json", "Authorization": authorization})
+    prepared = prepare("POST", path, headers, body.encode(), secret)
+    assert prepared.body is not None
+    return json.loads(prepared.body)["cache_salt"], prepared.headers.get(CACHE_PREFIX_HEADER, "")
+
+
+def prefix_of(path: str, body: str) -> str:
+    return cache_scope(path, body)[1]
 
 
 class TestCatalog:
@@ -356,7 +397,9 @@ class TestPolicy:
 class TestRouting:
     def test_spec_vector(self) -> None:
         assert cache_salt("test-secret", "test-api-key") == SPEC_SALT
-        assert cache_prefix("test-secret", "test-api-key", b'{"role":"user","content":"hello"}') == SPEC_PREFIX
+        keyed = b"\x00\x00\x00\x04spec" + b"\x00\x00\x00\x00" * 2 + b"\x00\x00\x00\x09\x00\x00\x00\x05hello"
+        assert prefix_input_of(SPEC_BODY.decode()) == keyed
+        assert cache_prefix("test-secret", "test-api-key", keyed) == SPEC_PREFIX
 
     @pytest.mark.parametrize("authorization", ["Bearer test-api-key", "bearer test-api-key", " BEARER  test-api-key "])
     def test_bearer_credential(self, authorization: str) -> None:
@@ -386,7 +429,7 @@ class TestRouting:
         )
         prepared = prepare("POST", "/v1/chat/completions", headers, body, "s")
         assert prepared.headers[MODEL_HEADER] == "caller", "a caller-set model header is kept"
-        assert CACHE_PREFIX_HEADER not in prepared.headers, "no prompt head: the derived prefix is absent"
+        assert CACHE_PREFIX_HEADER not in prepared.headers, "the request is not keyed: the derived prefix is absent"
         assert prepared.body is not None
         assert b'"seed":9007199254740993' in prepared.body
         assert json.loads(prepared.body)["cache_salt"] == cache_salt("s", "")
@@ -496,21 +539,6 @@ class TestRouting:
                 "s",
             )
 
-    def test_prompt_head_selection(self) -> None:
-        def head(text: str) -> str | None:
-            members = _cachesecret.scan_object(text)
-            assert members is not None
-            return prompt_head({m.key: m for m in members}, text)
-
-        assert head('{"instructions":"sys","input":[{"a":1}]}') == '"sys"'
-        assert head('{"instructions":"","input":[{"a":1}]}') == '{"a":1}'
-        assert head('{"messages":[ {"role":"user"} , 2]}') == '{"role":"user"}'
-        assert head('{"messages":[],"prompt":"p"}') == '"p"'
-        assert head('{"messages":null,"input":"text"}') == '"text"'
-        assert head('{"model":"m"}') is None
-        assert head('{"prompt":[]}') is None
-        assert head('{"messages":{"not":"array"}}') == '{"not":"array"}'
-
     def test_rank(self) -> None:
         hosts = ("a.example", "b.example", "c.example")
         ordered = rank(hosts, SPEC_PREFIX, "")
@@ -519,6 +547,238 @@ class TestRouting:
         assert rank(hosts, SPEC_PREFIX, ordered[2]) == [ordered[2], ordered[0], ordered[1]]
         assert rank(hosts, SPEC_PREFIX, "other.example") == ordered
         assert sorted(rank(hosts, "", "")) == sorted(hosts)
+
+
+def chat(tools: str, system: str, user: str, rest: str = "") -> str:
+    """A chat completions body with ``tools``, a system message, a first user message and ``rest``, further
+    messages."""
+    return (
+        '{"model":"test-model","tools":' + tools + ',"messages":[{"role":"system","content":"' + system + '"},'
+        '{"role":"user","content":"' + user + '"}' + rest + "]}"
+    )
+
+
+TOOL = '[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]'
+
+
+class TestCachePrefix:
+    """A prefix covers the ``prompt_cache_key``, the tools, the system message and the first user message, as the
+    model router's routing key does."""
+
+    def test_input_vectors(self) -> None:
+        keyed = prefix_input_of(SPEC_BODY.decode())
+        assert keyed == lp("spec") + lp("") + lp("") + lp(lp("hello"))
+        assert keyed is not None
+        assert len(keyed) == 29
+        tools = lp("n") + lp("1.5") + lp("name") + lp("f") + lp("strict") + lp("true")
+        assert len(tools) == 43
+        assert prefix_input_of(
+            '{"prompt_cache_key":"k","tools":[{"strict":true,"name":"f","n":1.5}],'
+            '"messages":[{"role":"system","content":"sys"}]}'
+        ) == lp("k") + lp(tools) + lp(lp("sys")) + lp(""), "object members go by name, each name and scalar framed"
+        numbers = prefix_input_of('{"prompt_cache_key":"k","tools":[{"n":1.50e0,"big":12345678901234567890}]}')
+        assert numbers is not None
+        assert lp("big") + lp("12345678901234567890") + lp("n") + lp("1.50e0") in numbers, (
+            "a number is its token in the body"
+        )
+
+    @pytest.mark.parametrize(
+        ("path", "body", "keyed"),
+        [
+            (
+                CHAT_PATH,
+                '{"model":"test-model","messages":[{"role":"user","content":"' + LONG + '"}]}',
+                lp("") + lp("") + lp("") + lp(lp("x" * (PREFIX_WINDOW_BYTES - 4))),
+            ),
+            (
+                "/v1/responses",
+                '{"model":"test-model","instructions":"be brief","input":"' + LONG + '"}',
+                lp("") + lp("") + lp(lp("be brief")) + lp(lp("x" * (PREFIX_WINDOW_BYTES - 16))),
+            ),
+            (
+                "/v1/completions",
+                '{"model":"test-model","prompt":["' + LONG + '","end"]}',
+                lp("") + lp("") + lp("") + lp(lp("x" * (PREFIX_WINDOW_BYTES - 4))),
+            ),
+        ],
+        ids=["chat", "responses", "completions"],
+    )
+    def test_header_is_the_hmac_of_the_input(self, path: str, body: str, keyed: bytes) -> None:
+        headers = httpx.Headers({"Content-Type": "application/json", "Authorization": SPEC_AUTHORIZATION})
+        prepared = prepare("POST", path, headers, body.encode(), SPEC_SECRET)
+        route_key = HKDF(
+            algorithm=hashes.SHA256(), length=32, salt=b"test-api-key", info=b"tinfoil/client-cache-route/v3"
+        ).derive(SPEC_SECRET.encode())
+        assert prepared.headers[CACHE_PREFIX_HEADER] == hmac.new(route_key, keyed, hashlib.sha256).hexdigest()
+        assert prepared.headers[MODEL_HEADER] == MODEL
+        assert prepared.body is not None
+        fields = json.loads(prepared.body)
+        assert fields["cache_salt"] == SPEC_SALT
+        assert "user_cache_secret" not in fields
+
+    def test_covers_what_the_router_keys_on(self) -> None:
+        body = chat(TOOL, "be brief", "first question " + LONG)
+        salt, base = cache_scope(CHAT_PATH, body)
+        assert base
+        later = ',{"role":"assistant","content":"an answer"},{"role":"user","content":"a second question"}'
+        reordered = '[{"function":{"parameters":{"type":"object"},"name":"lookup"},"type":"function"}]'
+        same = {
+            "later turns of a conversation keep its prefix": chat(TOOL, "be brief", "first question " + LONG, later),
+            "the order of an object's members changes nothing": chat(reordered, "be brief", "first question " + LONG),
+            "either role names the system message": body.replace('"role":"system"', '"role":"developer"', 1),
+            "what is not prompt is not covered": body.replace(
+                '"model":"test-model"', '"model":"another-model","temperature":0.5', 1
+            ),
+        }
+        for why, unchanged in same.items():
+            assert prefix_of(CHAT_PATH, unchanged) == base, why
+        keyed = '{"prompt_cache_key":"tenant-a",' + body[1:]
+        different = {
+            "another first user message": chat(TOOL, "be brief", "another question " + LONG),
+            "another system message": chat(TOOL, "be thorough", "first question " + LONG),
+            "other tools": chat('[{"type":"function","function":{"name":"search"}}]', "be brief", "first " + LONG),
+            "a prompt_cache_key": keyed,
+        }
+        for change, changed in different.items():
+            assert prefix_of(CHAT_PATH, changed) not in ("", base), change
+        assert prefix_of(CHAT_PATH, keyed) != prefix_of(CHAT_PATH, keyed.replace("tenant-a", "tenant-b"))
+        for scoped in (
+            cache_scope(CHAT_PATH, '{"user_cache_secret":"another-secret",' + body[1:]),
+            cache_scope(CHAT_PATH, body, authorization="Bearer another-api-key"),
+        ):
+            assert scoped[0] != salt, "another secret or API key has its own salt"
+            assert scoped[1] not in ("", base), "and its own prefix"
+
+    def test_the_fields_share_one_window(self) -> None:
+        """A system message that fills the window leaves the first user message out, so the conversations of one
+        application share a prefix."""
+        fills = "s" * PREFIX_WINDOW_BYTES
+        assert prefix_of(CHAT_PATH, chat("null", fills, "one question " + LONG)) == prefix_of(
+            CHAT_PATH, chat("null", fills, "another question " + LONG)
+        )
+        half = fills[: PREFIX_WINDOW_BYTES // 2]
+        assert prefix_of(CHAT_PATH, chat("null", half, "one question " + LONG)) != prefix_of(
+            CHAT_PATH, chat("null", half, "another question " + LONG)
+        )
+        assert prefix_of(CHAT_PATH, chat("null", "be brief", "same start " + LONG + " one end")) == prefix_of(
+            CHAT_PATH, chat("null", "be brief", "same start " + LONG + " another end")
+        ), "what lies past the window changes nothing"
+        keyed = prefix_input_of(chat("null", fills, "one question " + LONG))
+        assert keyed == lp("") + lp("") + lp(lp("s" * (PREFIX_WINDOW_BYTES - 4))) + lp("")
+
+    @pytest.mark.parametrize(
+        ("path", "body", "other"),
+        [
+            (
+                "/v1/responses",
+                '{"model":"test-model","instructions":"be brief","input":[{"role":"user","content":"first '
+                + LONG
+                + '"}]}',
+                '{"model":"test-model","instructions":"be brief","input":[{"role":"user","content":"other '
+                + LONG
+                + '"}]}',
+            ),
+            (
+                "/v1/responses",
+                '{"model":"test-model","input":"first ' + LONG + '"}',
+                '{"model":"test-model","input":"other ' + LONG + '"}',
+            ),
+            (
+                "/v1/completions",
+                '{"model":"test-model","prompt":"first ' + LONG + '"}',
+                '{"model":"test-model","prompt":"other ' + LONG + '"}',
+            ),
+        ],
+        ids=["responses: instructions and the first user input", "responses: a text input", "completions: the prompt"],
+    )
+    def test_each_endpoint(self, path: str, body: str, other: str) -> None:
+        assert prefix_of(path, body)
+        assert prefix_of(path, body) != prefix_of(path, other)
+        assert prefix_of(path, body) == prefix_of(path, '{"max_tokens":5,' + body[1:])
+
+    def test_responses_fields(self) -> None:
+        body = (
+            '{"prompt_cache_key":"k","instructions":"ins",'
+            '"input":[{"role":"assistant","content":"a"},7,{"role":"user","content":"u"}%s]}'
+        )
+        keyed = prefix_input_of(body % "", "/v1/responses")
+        assert keyed == lp("k") + lp("") + lp(lp("ins")) + lp(lp("u")), (
+            "instructions is the system field, and the first user item of input the user field"
+        )
+        later = ',{"role":"assistant","content":"answer"},{"role":"user","content":"again"}'
+        assert prefix_input_of(body % later, "/v1/responses") == keyed, "later input items keep the prefix"
+
+    @pytest.mark.parametrize(
+        ("path", "body", "counted"),
+        [
+            (
+                CHAT_PATH,
+                '{"model":"test-model","messages":[{"role":"system","content":"sys"},{"role":"user","content":"%s"}]}',
+                len("sys"),
+            ),
+            (
+                CHAT_PATH,
+                '{"model":"test-model","tools":[{"type":"function","function":{"name":"f"}}],'
+                '"messages":[{"role":"user","content":[{"type":"text","text":"%s"}]}]}',
+                len("function") + len("f") + len("text"),
+            ),
+            ("/v1/completions", '{"model":"test-model","prompt":["%s","end"]}', len("end")),
+            (
+                "/v1/responses",
+                '{"model":"test-model","instructions":"ins","input":[{"role":"user","content":"%s"}]}',
+                len("ins"),
+            ),
+            ("/mount/v1/responses", '{"model":"test-model","input":"%s"}', 0),
+        ],
+        ids=[
+            "chat",
+            "chat with tools and content parts",
+            "completions",
+            "responses",
+            "responses with a text input, under a mounted gateway",
+        ],
+    )
+    def test_needs_a_prompt_at_the_floor(self, path: str, body: str, counted: int) -> None:
+        """The floor applies to the router's measure of an endpoint's prompt: the string bytes of tools and of
+        every message's content. ``body`` measures ``counted`` bytes more than what fills it."""
+
+        def scope(text: str) -> str:
+            salt, prefix = cache_scope(path, text)
+            assert salt == SPEC_SALT, "the floor leaves the cache salt"
+            return prefix
+
+        under = body % ("x" * (MIN_PREFIX_PROMPT_BYTES - counted - 1))
+        assert scope(under) == "", "a prompt under the floor carries no prefix"
+        assert scope(body % ("x" * (MIN_PREFIX_PROMPT_BYTES - counted))), "a prompt at the floor carries one"
+        assert scope('{"prompt_cache_key":"key",' + under[1:]), "and so does a request with a prompt_cache_key"
+        assert scope('{"prompt_cache_key":"",' + under[1:]) == "", "unless the key is empty"
+
+    def test_other_members_are_not_part_of_the_prompt(self) -> None:
+        body = (
+            '{"model":"test-model","prompt":"' + LONG + '","input":"' + LONG + '",'
+            '"messages":[{"role":"user","content":"hello"}]}'
+        )
+        assert prefix_of(CHAT_PATH, body) == "", "members of another endpoint's request are not measured"
+        assert prefix_input_of('{"tools":"' + LONG + '","messages":[]}') == lp("") + lp(
+            lp("x" * (PREFIX_WINDOW_BYTES - 4))
+        ) + lp("") + lp(""), "tools alone can key a request"
+        assert prefix_input_of('{"messages":[{"role":"assistant","content":"' + LONG + '"}]}') is None, (
+            "a prompt at the floor without tools, a system message or a user message has no covered field"
+        )
+
+    def test_values_that_are_not_text(self) -> None:
+        assert prefix_input_of('{"prompt_cache_key":7,"messages":[{"role":"user","content":"hi"}]}') is None, (
+            "a prompt_cache_key that is not a string is no key"
+        )
+        keyed = prefix_input_of(
+            '{"prompt_cache_key":"k","messages":[{"role":"user","content":[null,true,false,{"b":2,"a":"\\ud800"}]}]}'
+        )
+        user = lp("true") + lp("false") + lp("a") + lp("\ufffd") + lp("b") + lp("2")
+        assert keyed == lp("k") + lp("") + lp("") + lp(user), "a lone surrogate is the replacement character"
+        nested = "[" * 2000 + '"deep"' + "]" * 2000
+        deep = prefix_input_of('{"prompt_cache_key":"k","tools":' + nested + "}")
+        assert deep is not None, "nesting deeper than the interpreter's call stack is not an error"
+        assert deep.startswith(lp("k"))
 
 
 class TestMultipart:
@@ -1270,6 +1530,41 @@ class TestCatalogCache:
         await seal.aclose()
         with pytest.raises(ConfigurationError, match=CLIENT_CLOSED):
             await seal.catalog()
+
+
+def test_prompts_under_the_floor_are_not_kept_on_one_replica() -> None:
+    """A prompt under the floor goes to any replica, as a request without a prefix does; a prompt at the floor
+    goes to its prefix's replica."""
+    hosts = ("a.example", "b.example", "c.example", "d.example")
+    requests = 32  # enough for a random choice to reach more than one replica
+
+    def sealed_to(prompt: str) -> tuple[str, str]:
+        """The replica that a new client seals a chat request with ``prompt`` to, and the request's prefix."""
+        sealed: list[tuple[str, str]] = []
+
+        def connect(host: str) -> httpx.BaseTransport:
+            def handler(request: httpx.Request) -> httpx.Response:
+                sealed.append((host, request.headers.get(CACHE_PREFIX_HEADER, "")))
+                return response(204)
+
+            return httpx.MockTransport(handler)
+
+        seal = seal_transport(connect, catalog_entries=catalog(hosts), secret=SPEC_SECRET)
+        body = '{"model":"test-model","messages":[{"role":"user","content":"' + prompt + '"}]}'
+        seal.handle_request(
+            httpx.Request(
+                "POST",
+                "https://gateway.example/v1/chat/completions",
+                headers={"Content-Type": "application/json"},
+                content=body.encode(),
+            )
+        )
+        return sealed[0]
+
+    assert len({sealed_to("hello")[0] for _ in range(requests)}) > 1, "a short prompt reaches more than one replica"
+    for _ in range(requests):
+        host, prefix = sealed_to(LONG)
+        assert host == rank(hosts, prefix, "")[0], "a long prompt is sent to its prefix's replica"
 
 
 def test_models_and_current_without_network(monkeypatch: pytest.MonkeyPatch) -> None:
