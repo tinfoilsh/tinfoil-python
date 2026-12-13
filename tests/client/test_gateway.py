@@ -8,6 +8,8 @@ import asyncio
 import hashlib
 import hmac
 import json
+import socket
+import sys
 import threading
 import time
 import warnings
@@ -1740,6 +1742,119 @@ def test_routes_keep_a_bounded_number_of_callers_and_replicas() -> None:
     assert routes.of(caller) == (), "the caller that has been known the longest is the one given up"
     assert routes.of(_Caller("m", "k")) != ()
     assert "Bearer" not in repr(_Caller("m", "Bearer key")), "a caller's credential is not printed with it"
+
+
+EARLY_BODY_BYTES = 4 << 20
+EARLY_SOCKET_BUFFER_BYTES = 64 << 10
+"""The size of each socket buffer of the early redirect test, far under the body's, so that the body can't be handed
+to the kernel whole while the gateway doesn't read it."""
+EARLY_LINGER = 0.1
+"""How long the gateway of the early redirect test keeps a connection that it gave up before it closes it."""
+EARLY_TIMEOUT = {"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0}
+
+
+class EarlyRedirectingGateway:
+    """A loopback gateway that answers a seal mismatch as soon as it has read the request's headers and gives the
+    connection up without reading the body, as a gateway does: it stops sending, and closes a moment later. A
+    request sealed to any other replica is read whole and answered with 204."""
+
+    def __init__(self) -> None:
+        self.listener = socket.socket()
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, EARLY_SOCKET_BUFFER_BYTES)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen()
+        self.port = self.listener.getsockname()[1]
+        self.heads: list[httpx.Headers] = []
+        self.received: list[int] = []
+        """The body bytes read from each connection."""
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self) -> None:
+        while True:
+            try:
+                connection, _ = self.listener.accept()
+            except OSError:
+                return
+            with connection:
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    data += connection.recv(EARLY_SOCKET_BUFFER_BYTES)
+                head, _, body = data.partition(b"\r\n\r\n")
+                fields = [line.partition(": ") for line in head.decode().split("\r\n")[1:]]
+                headers = httpx.Headers([(name, value) for name, _, value in fields])
+                self.heads.append(headers)
+                if headers[SEAL_HEADER] == INITIAL:
+                    reply = f"HTTP/1.1 412 Precondition Failed\r\nConnection: close\r\n{SEAL_HEADER}: next.example\r\n"
+                    connection.sendall(reply.encode() + b"Content-Length: 0\r\n\r\n")
+                    connection.shutdown(socket.SHUT_WR)
+                    self.received.append(len(body))
+                    time.sleep(EARLY_LINGER)
+                    continue
+                while len(body) < int(headers["Content-Length"]):
+                    body += connection.recv(EARLY_SOCKET_BUFFER_BYTES)
+                self.received.append(len(body))
+                connection.sendall(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+
+    def close(self) -> None:
+        # Closing a listening socket does not wake a thread that waits in accept; shutting it down does.
+        self.listener.shutdown(socket.SHUT_RDWR)
+        self.listener.close()
+        self.thread.join(5)
+
+
+class ToLoopback(httpx.BaseTransport):
+    """Sends each request to a loopback port over a real connection whose send buffer is small."""
+
+    def __init__(self, port: int) -> None:
+        self.port = port
+        options = [(socket.SOL_SOCKET, socket.SO_SNDBUF, EARLY_SOCKET_BUFFER_BYTES)]
+        self.inner = httpx.HTTPTransport(socket_options=options)
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        url = request.url.copy_with(scheme="http", host="127.0.0.1", port=self.port)
+        return self.inner.handle_request(
+            httpx.Request(
+                request.method, url, headers=request.headers, stream=request.stream, extensions=request.extensions
+            )
+        )
+
+    def close(self) -> None:
+        self.inner.close()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="whether a response that arrived before the peer reset the connection can still be read is the "
+    "platform's TCP behavior, which this test relies on as Linux has it",
+)
+def test_a_seal_redirect_that_arrives_while_the_body_is_sent() -> None:
+    """A gateway answers a seal mismatch from the request's headers and gives the connection up, so the 412 reaches
+    the client while it still sends the body. ``httpx`` reads no response before it has sent the request or failed
+    to: the send fails once the gateway closes, the 412 that had arrived is read then, and the redirect is followed
+    as one that arrives after the body."""
+    gateway = EarlyRedirectingGateway()
+    seal = seal_transport(lambda _: ToLoopback(gateway.port))
+    request = httpx.Request(
+        "POST",
+        "https://gateway.example/v1/audio/transcriptions",
+        headers={"Content-Type": "application/octet-stream", MODEL_HEADER: MODEL},
+        content=b"x" * EARLY_BODY_BYTES,
+        extensions={"timeout": EARLY_TIMEOUT},
+    )
+    try:
+        reply = seal.handle_request(request)
+        assert reply.status_code == 204
+        reply.close()
+    finally:
+        seal.close()
+        gateway.close()
+    assert [head[SEAL_HEADER] for head in gateway.heads] == [INITIAL, "next.example"]
+    given_up, whole = gateway.received
+    assert whole == EARLY_BODY_BYTES, "the replica that the gateway named receives the whole body"
+    assert given_up < EARLY_BODY_BYTES, "the first body is given up, not sent to its end"
+    for head in gateway.heads:
+        assert "Expect" not in head, "the client asks for no leave to send its body"
 
 
 def test_prompts_under_the_floor_are_not_kept_on_one_replica() -> None:
