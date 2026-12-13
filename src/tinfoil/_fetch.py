@@ -1,6 +1,6 @@
 """Retrieval of raw attestation documents from enclaves, and the bounded GET it is built on, which the router
-attestation fetch and the gateway catalog share. Nothing here parses a document; verification belongs to the
-verifier."""
+attestation fetch, the gateway's replica attestation and the gateway catalog share. Nothing here parses a document;
+verification belongs to the verifier."""
 
 from __future__ import annotations
 
@@ -28,6 +28,14 @@ MAX_REDIRECTS = 10
 # The transports every fetch sends through when set; tests point them at a mock. None selects httpx's own.
 _TRANSPORT: httpx.BaseTransport | None = None
 _ASYNC_TRANSPORT: httpx.AsyncBaseTransport | None = None
+
+
+class StatusError(Exception):
+    """The cause of the NetworkError that a fetch raises for a response whose status is not a success."""
+
+    def __init__(self, url: str, status_code: int, reason_phrase: str) -> None:
+        super().__init__(f"HTTP GET {url}: {status_code} {reason_phrase}")
+        self.status_code = status_code
 
 
 def document_url(host: str, relay: str, nonce: bytes) -> str:
@@ -335,7 +343,7 @@ def _check_encoding(response: httpx.Response, url: str) -> None:
 
 def _check_status(response: httpx.Response, url: str, ok: tuple[int, int]) -> None:
     if not ok[0] <= response.status_code <= ok[1]:
-        raise network_error(f"HTTP GET {url}: {response.status_code} {response.reason_phrase}")
+        raise network_error(StatusError(url, response.status_code, response.reason_phrase))
 
 
 def _read(chunks: Iterator[bytes], bound: _Deadline, url: str, overall: float, max_bytes: int) -> bytes:
@@ -369,6 +377,7 @@ __all__ = [
     "FETCH_TIMEOUT",
     "MAX_DOCUMENT_BYTES",
     "MAX_REDIRECTS",
+    "StatusError",
     "document_url",
     "fetch_document",
     "fetch_document_async",

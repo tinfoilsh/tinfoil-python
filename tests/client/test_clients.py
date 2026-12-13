@@ -33,7 +33,7 @@ from tests.client.helpers import (
     response,
     verification,
 )
-from tinfoil import _cachesecret, _ehbp, _fetch, _router, _transport
+from tinfoil import _cachesecret, _ehbp, _fetch, _gateway, _router, _transport
 from tinfoil._chain import ENCLAVE_URL_HEADER
 from tinfoil._clients import (
     GATEWAY_URL_INVALID,
@@ -46,7 +46,19 @@ from tinfoil._clients import (
 )
 from tinfoil._ehbp import NO_HYBRID_KEM
 from tinfoil._errors import AttestationError, ConfigurationError, NetworkError, TinfoilError
-from tinfoil._gateway import Catalog, CatalogEntry, ModelPin, ReplicaVerification, rank
+from tinfoil._gateway import (
+    CACHE_PREFIX_HEADER,
+    MAX_PICK_ATTEMPTS,
+    MODEL_HEADER,
+    PROJECT_HEADER,
+    REPO_HEADER,
+    SEAL_HEADER,
+    Catalog,
+    CatalogEntry,
+    ModelPin,
+    ReplicaVerification,
+    rank,
+)
 from tinfoil._keys import is_key_rejection
 from tinfoil._tls import PinnedTransport
 from tinfoil._transport import CLIENT_CLOSED
@@ -70,6 +82,7 @@ from tinfoil.verifier._document.collateral.collateral import FORMAT_V2, FORMAT_V
 
 Handler = Callable[[httpx.Request], httpx.Response]
 ATTESTATION_PATH = "/.well-known/tinfoil-attestation"
+REPLICA_ATTESTATION_PATH = "/replica-attestation"
 PINS = {"m": ModelPin(project="tinfoil-inference/m")}
 """Pins the model that the gateway tests' catalogs list."""
 REPO_PIN_DEPRECATED = pytest.mark.filterwarnings("ignore:ModelPin.repo is deprecated:DeprecationWarning")
@@ -82,14 +95,19 @@ class Network:
     """The network every client reaches: attestation documents are JSON ``{"key": ..., "deadline": ...}`` that
     the patched verifier turns into a verification; Tinfoil's router endpoint proposes the first of ``routers``
     that the request does not exclude, with its document, which the verifier rejects with the router's entry in
-    ``documents`` when that is an exception, and answers 503 when none is left; everything else is answered by
-    ``handler``."""
+    ``documents`` when that is an exception, and answers 503 when none is left; a gateway selects the first of
+    ``replicas`` that the request does not exclude, in the same way, names ``entry`` to verify it against, and
+    answers 404 when none is left; everything else, including a request for a replica while ``replicas`` is
+    empty, is answered by ``handler``."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.requests: list[httpx.Request] = []
         self.documents: dict[str, VerifiedFacts | Exception] = {}
         self.pins: list[Pin] = []
+        self.nonces: list[bytes] = []
         self.routers: list[str] = []
+        self.replicas: list[str] = []
+        self.entry: dict[str, str] = {PROJECT_HEADER: "tinfoil-inference/m"}
         self.handler: Handler = lambda _: response(200, b"ok")
         self.ehbp = EHBPServer()
         for module, name in (
@@ -97,13 +115,15 @@ class Network:
             (_fetch, "_ASYNC_TRANSPORT"),
             (_ehbp, "_INNER_TRANSPORT"),
             (_ehbp, "_ASYNC_INNER_TRANSPORT"),
+            (_gateway, "_MODELS_TRANSPORT"),
+            (_gateway, "_ASYNC_MODELS_TRANSPORT"),
         ):
             monkeypatch.setattr(module, name, httpx.MockTransport(self.handle))
         monkeypatch.setattr(Verifier, "verify_v3", self.verify)
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        if request.url.path == "/.well-known/tinfoil-attestation":
+        if request.url.path.endswith(ATTESTATION_PATH):
             host = request.url.params.get("enclave", request.url.netloc.decode())
             document = self.documents.get(host, NetworkError("no network in this test"))
             if isinstance(document, Exception):
@@ -117,10 +137,19 @@ class Network:
                     body = served.code_tag.encode() if isinstance(served, VerifiedFacts) else REJECT + host.encode()
                     return response(200, body, {_router.HOST_HEADER: host})
             return response(503)
+        if request.url.path.endswith(REPLICA_ATTESTATION_PATH) and self.replicas:
+            excluded = request.url.params.get("exclude", "").split(",")
+            for label in self.replicas:
+                if label not in excluded:
+                    served = self.documents.get(label)
+                    body = served.code_tag.encode() if isinstance(served, VerifiedFacts) else REJECT + label.encode()
+                    return response(200, body, {SEAL_HEADER: label, **self.entry})
+            return response(404)
         return self.handler(request)
 
     def verify(self, doc: bytes, nonce: bytes, pin: Pin) -> VerificationReport:
         self.pins.append(pin)
+        self.nonces.append(nonce)
         if doc.startswith(REJECT):
             rejection = self.documents.get(doc[len(REJECT) :].decode())
             raise rejection if isinstance(rejection, Exception) else AttestationError("document fails verification")
@@ -548,16 +577,21 @@ class TestGatewayClient:
         assert str(err.value) == GATEWAY_URL_INVALID
         assert network.requests == []
 
-    def test_fetches_the_catalog_before_returning(self, network: Network) -> None:
-        with pytest.raises(NetworkError):
-            GatewayHTTPClient(model_pins=PINS, url="https://gateway.example/")
-        assert network.hosts() == ["gateway.example"]
-        network.handler = lambda _: response(200, b'{"m": {"project": "tinfoil-inference/m", "hosts": ["a.example"]}}')
+    def test_does_no_network_io_before_returning(self, network: Network) -> None:
+        def unreachable(_: httpx.Request) -> httpx.Response:
+            raise NetworkError("gateway unreachable")
+
+        network.handler = unreachable
         client = GatewayHTTPClient(model_pins=PINS, url="https://gateway.example")
+        assert network.requests == [], "a gateway client is built without network I/O"
         assert client.base_url == "https://gateway.example/"
-        assert client.models() == ["m"]
         assert client.replicas() == []
+        with pytest.raises(NetworkError, match="gateway unreachable"):
+            client.ensure_verified("m")
+        assert network.hosts() == ["gateway.example"], "an unreachable gateway fails a model's first use"
         client.close()
+        GatewayHTTPClient(model_pins=PINS, url="https://gateway.example", catalog=dict).close()
+        assert network.requests == [], "and so is one with a catalog"
 
     @pytest.mark.parametrize(
         ("url", "root"),
@@ -573,21 +607,22 @@ class TestGatewayClient:
     def test_joins_its_endpoints_under_its_url(
         self, network: Network, monkeypatch: pytest.MonkeyPatch, url: str | None, root: str
     ) -> None:
-        """The gateway's URL is its origin or the URL that it is mounted under: the catalog fetch, the attestation
-        relay and an OpenAI client's requests all join under it, as under an ``EHBP`` proxy URL, whether or not it
-        has a path and ends with a slash."""
+        """The gateway's URL is its origin or the URL that it is mounted under: the request for a replica, the
+        attestation relay, the model list and an OpenAI client's requests all join under it, as under an ``EHBP``
+        proxy URL, whether or not it has a path and ends with a slash."""
         from tinfoil import OpenAIClient
 
+        models = b'{"object": "list", "data": [{"id": "m", "object": "model", "created": 0, "owned_by": "tinfoil"}]}'
+
         def handler(request: httpx.Request) -> httpx.Response:
-            if str(request.url) == root + "catalog":
-                return response(200, b'{"m": {"project": "tinfoil-inference/m", "hosts": ["replica.example"]}}')
-            raise NetworkError("no replica in this test")
+            if request.url.path.endswith("/models"):
+                return response(200, models, {"Content-Type": "application/json"})
+            raise NetworkError("the gateway names no replica")
 
         network.handler = handler
         client = GatewayHTTPClient(model_pins=PINS, url=url, user_cache_secret="s")
-        assert [str(r.url) for r in network.requests] == [root + "catalog"], "the catalog joins under the URL"
+        assert network.requests == [], "a gateway client is built without network I/O"
         assert client.base_url == root
-        network.requests = []
         sent: list[str] = []
         handle = client._transport.handle_request
 
@@ -598,14 +633,27 @@ class TestGatewayClient:
         monkeypatch.setattr(client._transport, "handle_request", record)
         openai_client = OpenAIClient(client, api_key="k", max_retries=0)
         assert openai_client.base_url == root + "v1/"
-        with pytest.raises(NetworkError):
+        with pytest.raises(NetworkError, match="the gateway names no replica"):
             openai_client.chat.completions.create(model="m", messages=[{"role": "user", "content": "hello"}])
         assert sent == [root + "v1/chat/completions"], "the request joins the API path under the gateway's URL"
-        relayed = [str(r.url) for r in network.requests if r.url.path.endswith(ATTESTATION_PATH)]
-        assert relayed, "the replica's attestation was fetched"
-        for fetched in relayed:
-            assert fetched.startswith(root + ".well-known/tinfoil-attestation?"), fetched
-            assert "&enclave=replica.example" in fetched
+        [asked] = network.requests
+        assert str(asked.url).startswith(root + "replica-attestation?nonce="), "a replica is asked for under the URL"
+
+        network.requests = []
+        assert [model.id for model in openai_client.models.list()] == ["m"], "the model list is the gateway's answer"
+        assert [str(r.url) for r in network.requests] == [root + "v1/models"], "and is asked for as it is"
+
+        network.requests = []
+        network.replicas = ["replica-1"]
+        network.serve("replica-1")
+        client.ensure_verified("m")
+        client.reverify("m")
+        selected, relayed = (str(r.url) for r in network.requests)
+        assert selected.startswith(root + "replica-attestation?nonce=")
+        assert relayed.startswith(root + ".well-known/tinfoil-attestation?nonce="), (
+            "a named replica's attestation is relayed under the URL"
+        )
+        assert relayed.endswith("&enclave=replica-1"), "with its label as the enclave"
         openai_client.close()
 
     def test_serves_pinned_models_without_network(self, network: Network) -> None:
@@ -623,7 +671,6 @@ class TestGatewayClient:
             user_cache_secret="test-secret",
         )
         assert client.base_url == "https://inference-gateway.tinfoil.sh/"
-        assert client.models() == ["pinned", "project"], "pins may name models the catalog doesn't list"
         assert client.replicas() == [], "a model's replicas are verified on its first request"
         with pytest.raises(ConfigurationError, match='model "unpinned" is not pinned'):
             client.ensure_verified("unpinned")
@@ -651,7 +698,7 @@ class TestGatewayClient:
         assert [v.host for v in client.replicas()] == ["replica.example"]
         client.close()
         with pytest.raises(ConfigurationError, match="closed"):
-            client.models()
+            client.ensure_verified("m")
 
     @REPO_PIN_DEPRECATED
     @pytest.mark.parametrize(
@@ -773,7 +820,6 @@ class TestGatewayClient:
         client = GatewayHTTPClient(
             model_pins=PINS, url="https://gateway.example/", catalog=lambda: entries, user_cache_secret="s"
         )
-        assert client.models() == []
         with pytest.raises(ConfigurationError, match='model "m" has no valid bare tinfoil-inference/ project'):
             client.http_client.post(client.base_url + "chat/completions", json={"model": "m"})
         with pytest.raises(ConfigurationError, match='model "m" has no valid bare tinfoil-inference/ project'):
@@ -881,6 +927,239 @@ class TestGatewayClient:
         client.close()
 
 
+CHAT = "https://gateway.example/v1/chat/completions"
+KEYED = {"model": "m", "prompt_cache_key": "k", "messages": [{"role": "user", "content": "hello"}]}
+"""A chat request that carries a cache prefix."""
+
+
+def fixed_status(status: int) -> Handler:
+    return lambda _: response(status)
+
+
+def paths(network: Network) -> list[str]:
+    """The paths of the requests that the network received, which it then forgets."""
+    seen = [request.url.path for request in network.requests]
+    network.requests = []
+    return seen
+
+
+class TestGatewaySelects:
+    """A gateway client without a catalog: the gateway selects a caller's replica, and the client verifies it."""
+
+    def test_a_caller_without_a_replica_asks_the_gateway_for_one(self, network: Network) -> None:
+        network.replicas = ["replica-1"]
+        network.serve("replica-1")
+        network.handler = network.ehbp.handle
+        client = GatewayHTTPClient(model_pins=PINS, url="https://gateway.example/", user_cache_secret="s")
+        reply = client.http_client.post(CHAT, json=KEYED, headers={"Authorization": "Bearer one"})
+        assert reply.content.startswith(b"echo:")
+        asked, sealed = network.requests
+        assert asked.url.path == REPLICA_ATTESTATION_PATH
+        assert list(asked.url.params.keys()) == ["nonce"]
+        prefix = sealed.headers[CACHE_PREFIX_HEADER]
+        assert (asked.headers[MODEL_HEADER], asked.headers["Authorization"], asked.headers[CACHE_PREFIX_HEADER]) == (
+            "m",
+            "Bearer one",
+            prefix,
+        )
+        assert network.nonces == [bytes.fromhex(asked.url.params["nonce"])], (
+            "the answer's document is verified as one fetched for the request's nonce"
+        )
+        assert network.pins == [Pin(project="tinfoil-inference/m")]
+        assert str(sealed.url) == CHAT
+        assert sealed.headers[SEAL_HEADER] == "replica-1"
+        assert sealed.headers[ENCLAVE_URL_HEADER] == "https://replica-1"
+        assert ENCAPSULATED_KEY_HEADER in sealed.headers
+        assert json.loads(network.ehbp.plaintexts[-1])["model"] == "m", "the replica's key opens the body"
+        assert network.hosts() == ["gateway.example"] * 2, "the label is never resolved or connected to"
+
+        for later in (KEYED, {**KEYED, "prompt_cache_key": "another"}, {"model": "m", "messages": []}):
+            client.http_client.post(CHAT, json=later, headers={"Authorization": "Bearer one"})
+        assert paths(network) == ["/v1/chat/completions"] * 3, "the gateway is not asked to select again"
+
+        client.http_client.post(CHAT, json=KEYED, headers={"Authorization": "Bearer two"})
+        assert network.requests[0].headers["Authorization"] == "Bearer two"
+        assert paths(network) == [REPLICA_ATTESTATION_PATH, "/v1/chat/completions"], "a credential has its own replicas"
+        assert len(network.pins) == 1, "a replica that is already verified is not verified again"
+
+        client.http_client.post(CHAT, json={"model": "m", "messages": []})
+        asked = network.requests[0]
+        assert asked.url.path == REPLICA_ATTESTATION_PATH
+        for name in ("Authorization", CACHE_PREFIX_HEADER):
+            assert name not in asked.headers, "a request without a credential or a prefix asks without them"
+        assert [(v.host, v.models) for v in client.replicas()] == [("replica-1", ("m",))]
+        client.close()
+
+    def test_a_replica_that_fails_verification_is_excluded(self, network: Network) -> None:
+        network.replicas = ["bad", "good"]
+        network.documents["bad"] = AttestationError("document fails verification")
+        network.serve("good")
+        network.handler = network.ehbp.handle
+        client = GatewayHTTPClient(url="https://gateway.example/", user_cache_secret="s")
+        assert client.http_client.post(CHAT, json={"model": "m"}).content.startswith(b"echo:")
+        first, second, sealed = network.requests
+        assert "exclude" not in first.url.params
+        assert second.url.params["exclude"] == "bad"
+        assert first.url.params["nonce"] != second.url.params["nonce"], "each request for a replica has a fresh nonce"
+        assert sealed.headers[SEAL_HEADER] == "good", "nothing is sealed to the replica that failed"
+        by_host = {v.host: v for v in client.replicas()}
+        assert by_host["bad"].current is None
+        assert isinstance(by_host["bad"].last_attempt[1], AttestationError)
+        assert by_host["good"].reference == "tinfoil-inference/m", "an unpinned model's replica is verified against it"
+        client.close()
+
+        network.requests = []
+        network.replicas = ["bad", "worse", "worst", "good"]
+        for label in ("worse", "worst"):
+            network.documents[label] = AttestationError(f"{label} fails verification")
+        client = GatewayHTTPClient(url="https://gateway.example/", user_cache_secret="s")
+        with pytest.raises(AttestationError, match="worst fails verification"):
+            client.http_client.post(CHAT, json={"model": "m"})
+        assert paths(network) == [REPLICA_ATTESTATION_PATH] * MAX_PICK_ATTEMPTS, "the gateway is asked a bounded number"
+        client.close()
+
+    def test_a_seal_redirect_joins_the_callers_replicas(self, network: Network) -> None:
+        network.replicas = ["replica-1"]
+        network.serve("replica-1")
+        network.serve("replica-2")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.headers.get(SEAL_HEADER) == "replica-1":
+                return response(412, headers={SEAL_HEADER: "replica-2"})
+            return network.ehbp.handle(request)
+
+        network.handler = handler
+        client = GatewayHTTPClient(model_pins=PINS, url="https://gateway.example/", user_cache_secret="s")
+        headers = {"Authorization": "Bearer one"}
+        assert client.http_client.post(CHAT, json=KEYED, headers=headers).content.startswith(b"echo:")
+        _, first, relayed, second = network.requests
+        sealed = "/v1/chat/completions"
+        assert paths(network) == [REPLICA_ATTESTATION_PATH, sealed, ATTESTATION_PATH, sealed]
+        assert relayed.url.host == "gateway.example"
+        assert relayed.url.params["enclave"] == "replica-2", "the named replica's document is relayed by its label"
+        assert "Authorization" not in relayed.headers, "a relayed fetch carries nothing that identifies the caller"
+        assert (first.headers[SEAL_HEADER], second.headers[SEAL_HEADER]) == ("replica-1", "replica-2")
+        assert str(second.url) == CHAT, "the re-sealed request goes to the same URL"
+
+        client.http_client.post(CHAT, json=KEYED, headers=headers)
+        [direct] = network.requests
+        assert direct.headers[SEAL_HEADER] == "replica-2", "later requests with the prefix seal there directly"
+        assert [v.host for v in client.replicas()] == ["replica-1", "replica-2"]
+        client.close()
+
+    @pytest.mark.parametrize(
+        ("entry", "error", "message"),
+        [
+            ({}, ConfigurationError, 'model "m" has no valid bare tinfoil-inference/ project'),
+            (
+                {REPO_HEADER: "tinfoilsh/m"},
+                ConfigurationError,
+                'model "m" has no valid bare tinfoil-inference/ project',
+            ),
+            (
+                {PROJECT_HEADER: "tinfoil-inference/other"},
+                AttestationError,
+                'model "m": expected project "tinfoil-inference/m", gateway offered "tinfoil-inference/other"',
+            ),
+        ],
+        ids=["no entry", "a repository alone", "another project"],
+    )
+    def test_an_answer_that_the_pin_refuses_is_not_verified(
+        self, network: Network, entry: dict[str, str], error: type[TinfoilError], message: str
+    ) -> None:
+        network.replicas = ["replica-1"]
+        network.serve("replica-1")
+        network.entry = entry
+        client = GatewayHTTPClient(model_pins=PINS, url="https://gateway.example/", user_cache_secret="s")
+        with pytest.raises(error, match=message):
+            client.http_client.post(CHAT, json={"model": "m"})
+        assert paths(network) == [REPLICA_ATTESTATION_PATH], "nothing is sealed"
+        assert network.pins == [], "the answer's document is not verified"
+        assert client.replicas() == []
+        client.close()
+
+    def test_a_model_that_the_gateway_does_not_serve_is_a_configuration_error(self, network: Network) -> None:
+        network.handler = lambda _: response(404)
+        client = GatewayHTTPClient(url="https://gateway.example/")
+        with pytest.raises(ConfigurationError, match='model "absent" is not served by the gateway'):
+            client.http_client.post(CHAT, json={"model": "absent"})
+        with pytest.raises(ConfigurationError, match='model "absent" is not served by the gateway'):
+            client.ensure_verified("absent")
+        for status in (401, 500, 503):
+            network.handler = fixed_status(status)
+            with pytest.raises(NetworkError, match=str(status)):
+                client.http_client.post(CHAT, json={"model": "absent"})
+        client.close()
+
+    @pytest.mark.parametrize("location", ["http://gateway.example/v1/models", "https://elsewhere.example/v1/models"])
+    def test_a_model_list_request_is_not_followed_off_the_gateway(self, network: Network, location: str) -> None:
+        """A request for the model list is not sealed, so the client's origin binding alone keeps it, and the
+        credential that it carries, on the gateway."""
+        network.handler = lambda _: response(302, headers={"Location": location})
+        client = GatewayHTTPClient(url="https://gateway.example/")
+        models = "https://gateway.example/v1/models"
+        headers = {"Authorization": "Bearer key"}
+        assert client.http_client.get(models, headers=headers).status_code == 302, "a redirect is the caller's to read"
+        with pytest.raises(ConfigurationError, match="refusing to send request"):
+            client.http_client.get(models, headers=headers, follow_redirects=True)
+        assert [str(request.url) for request in network.requests] == [models] * 2, "the redirect is not followed"
+        for request in network.requests:
+            assert SEAL_HEADER not in request.headers
+            assert ENCAPSULATED_KEY_HEADER not in request.headers
+        client.close()
+
+
+@pytest.mark.asyncio
+async def test_async_gateway_selects(network: Network) -> None:
+    network.replicas = ["bad", "replica-1"]
+    network.documents["bad"] = AttestationError("document fails verification")
+    network.serve("replica-1")
+    network.serve("replica-2")
+    moved = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return response(302, headers={"Location": "https://elsewhere.example/v1/models"})
+        if moved and request.headers.get(SEAL_HEADER) == "replica-1":
+            return response(412, headers={SEAL_HEADER: "replica-2"})
+        return network.ehbp.handle(request)
+
+    network.handler = handler
+    gateway = await AsyncGatewayHTTPClient.create(
+        model_pins=PINS, url="https://gateway.example/", user_cache_secret="s"
+    )
+    assert network.requests == [], "a gateway client is built without network I/O"
+    headers = {"Authorization": "Bearer one"}
+    assert (await gateway.http_client.post(CHAT, json=KEYED, headers=headers)).content.startswith(b"echo:")
+    first, second, sealed = network.requests
+    assert paths(network) == [REPLICA_ATTESTATION_PATH] * 2 + ["/v1/chat/completions"]
+    assert "exclude" not in first.url.params
+    assert second.url.params["exclude"] == "bad"
+    assert (second.headers[MODEL_HEADER], second.headers["Authorization"]) == ("m", "Bearer one")
+    assert second.headers[CACHE_PREFIX_HEADER] == sealed.headers[CACHE_PREFIX_HEADER]
+    assert network.nonces[-1] == bytes.fromhex(second.url.params["nonce"])
+    assert sealed.headers[SEAL_HEADER] == "replica-1"
+
+    await gateway.http_client.post(CHAT, json=KEYED, headers=headers)
+    assert paths(network) == ["/v1/chat/completions"], "a caller with a replica asks for no other"
+    moved = True
+    await gateway.http_client.post(CHAT, json=KEYED, headers=headers)
+    assert paths(network) == ["/v1/chat/completions", ATTESTATION_PATH, "/v1/chat/completions"]
+    await gateway.http_client.post(CHAT, json=KEYED, headers=headers)
+    [direct] = network.requests
+    assert direct.headers[SEAL_HEADER] == "replica-2", "later requests with the prefix seal there directly"
+
+    network.requests = []
+    models = "https://gateway.example/v1/models"
+    with pytest.raises(ConfigurationError, match="refusing to send request"):
+        await gateway.http_client.get(models, headers=headers, follow_redirects=True)
+    [listing] = network.requests
+    assert str(listing.url) == models
+    assert listing.headers["Authorization"] == "Bearer one"
+    assert SEAL_HEADER not in listing.headers
+    await gateway.close()
+
+
 @pytest.mark.asyncio
 async def test_async_clients(network: Network) -> None:
     for cls in (AsyncEnclaveHTTPClient, AsyncRouterHTTPClient, AsyncGatewayHTTPClient):
@@ -939,7 +1218,6 @@ async def test_async_clients(network: Network) -> None:
     gateway = await AsyncGatewayHTTPClient.create(
         model_pins=PINS, url="https://gateway.example/", catalog=lambda: entries, user_cache_secret="s"
     )
-    assert await gateway.models() == ["m"]
     with pytest.raises(ConfigurationError, match='model "unpinned" is not pinned'):
         await gateway.ensure_verified("unpinned")
     with pytest.raises(ConfigurationError, match='model "unpinned" is not pinned'):
@@ -1575,22 +1853,20 @@ async def test_async_gateway_joins_its_endpoints_under_its_url(network: Network)
     from tinfoil import AsyncOpenAIClient
 
     root = "https://gateway.example/mount/"
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if str(request.url) == root + "catalog":
-            return response(200, b'{"m": {"project": "tinfoil-inference/m", "hosts": ["replica.example"]}}')
-        raise NetworkError("no replica in this test")
-
-    network.handler = handler
+    network.replicas = ["replica-1"]
+    network.serve("replica-1")
     gateway = await AsyncGatewayHTTPClient.create(model_pins=PINS, url="https://gateway.example/mount")
-    assert [str(r.url) for r in network.requests] == [root + "catalog"]
+    assert network.requests == [], "a gateway client is built without network I/O"
     assert gateway.base_url == root
-    network.requests = []
-    with pytest.raises(NetworkError):
-        await gateway.ensure_verified("m")
-    relayed = [str(r.url) for r in network.requests]
-    assert relayed
-    assert all(url.startswith(root + ".well-known/tinfoil-attestation?") for url in relayed), relayed
+    await gateway.ensure_verified("m")
+    await gateway.reverify("m")
+    listed = await gateway.http_client.get(root + "v1/models")
+    assert listed.content == b"ok", "the model list is the gateway's answer"
+    asked, relayed, models = (str(r.url) for r in network.requests)
+    assert asked.startswith(root + "replica-attestation?nonce=")
+    assert relayed.startswith(root + ".well-known/tinfoil-attestation?nonce=")
+    assert relayed.endswith("&enclave=replica-1")
+    assert models == root + "v1/models"
     assert AsyncOpenAIClient(gateway, api_key="k").base_url == root + "v1/"
     await gateway.close()
 

@@ -1,11 +1,10 @@
-"""The gateway: the catalog, the pin policy, routing headers and the cache salt spliced into the body, the bound
-on buffered uploads, seal redirects with their single replay and bound, replica selection and retention, and
-the catalog cache."""
+"""The gateway: the catalog, the pin policy, routing headers, the cache prefix and the cache salt spliced into the
+body, the bound on buffered uploads, seal redirects with their single replay and bound, replica selection and
+retention, the replicas that the gateway selects, and the request for the model list."""
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import hmac
 import json
@@ -14,21 +13,27 @@ import time
 import warnings
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
+from typing import NamedTuple
 
 import httpx
 import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from tests.client.helpers import Recorder, facts_of, report_of, response, verification
-from tinfoil import _cachesecret, _fetch, _gateway
+from tests.client.helpers import Recorder, facts_of, fake_enclave, report_of, response, verification
+from tinfoil import _cachesecret, _ehbp, _fetch, _gateway
 from tinfoil._chain import ENCLAVE_URL_HEADER, replayable
 from tinfoil._errors import AttestationError, ConfigurationError, NetworkError, TinfoilError, network_error
 from tinfoil._gateway import (
     CACHE_PREFIX_HEADER,
+    MAX_CALLER_REPLICAS,
+    MAX_CALLERS,
     MAX_CATALOG_BYTES,
+    MAX_PICK_ATTEMPTS,
     MODEL_HEADER,
+    PROJECT_HEADER,
+    REPO_HEADER,
     SEAL_HEADER,
     AsyncGatewayTransport,
     AsyncReplicaTransport,
@@ -37,14 +42,16 @@ from tinfoil._gateway import (
     GatewayTransport,
     ModelPin,
     ReplicaTransport,
-    _AsyncCatalogCache,
-    _CatalogCache,
+    _Caller,
     _Policy,
     _Replica,
+    _Routes,
     bearer_credential,
     cache_prefix,
     cache_salt,
     fetch_catalog,
+    fetch_replica,
+    fetch_replica_async,
     multipart_model,
     parse_catalog,
     prefix_input,
@@ -53,9 +60,10 @@ from tinfoil._gateway import (
     replica_chain,
 )
 from tinfoil._keys import PeerLacksKeyError, key_rejection
-from tinfoil._transport import CLIENT_CLOSED
-from tinfoil._types import TimeoutTypes, VerificationAttempt
-from tinfoil.verifier import EndorsedArtifacts, Pin, Policy, VerificationReport
+from tinfoil._sdkinfo import attestation_headers
+from tinfoil._transport import CLIENT_CLOSED, AsyncAttestedTransport, AsyncEHBPMode, AttestedTransport, EHBPMode
+from tinfoil._types import VerificationAttempt
+from tinfoil.verifier import NONCE_SIZE, EndorsedArtifacts, Pin, Policy, VerificationReport, VerifiedFacts
 
 MODEL = "test-model"
 PINS = {MODEL: ModelPin(project="tinfoil-inference/test")}
@@ -110,6 +118,9 @@ class FakeKeyed:
                 raise
             self.last = (self.verified, None)
         return self.verified
+
+    def ensure_verified_with(self, document: bytes, nonce: bytes, *, timeout: object = None) -> VerificationReport:
+        return self.ensure_verified(timeout=timeout)
 
 
 class FakeChain(httpx.BaseTransport):
@@ -1170,7 +1181,6 @@ class TestVerifications:
         )
         with pytest.raises(NetworkError, match="verification failed"):
             unreachable.ensure_verified(MODEL)
-        assert seal.models() == [MODEL]
 
     def test_evicts_replicas_a_changed_catalog_no_longer_lists(self) -> None:
         closes: dict[str, int] = {}
@@ -1267,269 +1277,469 @@ def test_replica_chain_replays_and_names_the_replica() -> None:
         assert replayable(attempt)
 
 
-class TestCatalogCache:
-    def test_fetches_on_first_use_and_keeps_success(self) -> None:
-        failure = network_error("gateway unavailable")
-        release = threading.Event()
-        fetches = 0
+class Pick(NamedTuple):
+    """One request for a replica that a ``SelectingGateway`` received."""
 
-        def fetch(timeout: TimeoutTypes) -> Catalog:
-            nonlocal fetches
-            fetches += 1
-            release.wait(5)
-            if fetches == 1:
-                raise failure
-            return catalog()
+    model: str
+    authorization: str
+    prefix: str
+    exclude: tuple[str, ...]
 
-        cache = _CatalogCache(fetch)
-        results: list[BaseException | Catalog] = []
 
-        def get() -> None:
-            try:
-                results.append(cache.get(5.0))
-            except BaseException as err:
-                results.append(err)
+class SelectingGateway:
+    """A gateway that selects replicas, behind the fetch seam, and the transports that ask it. It answers the nth
+    request for a replica with the nth of ``answers``, and every later one with the last. Each replica verifies
+    through a real attested transport unless it is in ``broken``, and answers a request as ``reply`` says, or
+    with 204."""
 
-        threads = [threading.Thread(target=get) for _ in range(3)]
-        for thread in threads:
-            thread.start()
-        time.sleep(0.05)
-        release.set()
-        for thread in threads:
-            thread.join(5)
-        assert all(result is failure for result in results)
-        assert fetches == 1, "concurrent first uses share one fetch"
-        assert MODEL in cache.get(5.0), "a failed fetch is retried on the next use"
-        cache.get(5.0)
-        assert fetches == 2, "a fetched catalog is kept"
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *answers: str) -> None:
+        self.answers = list(answers)
+        self.named: dict[str, str] = {PROJECT_HEADER: "tinfoil-inference/test"}
+        """What the gateway says to verify a replica against."""
+        self.asked: list[httpx.Request] = []
+        self.picks: list[Pick] = []
+        self.broken: set[str] = set()
+        self.lifetime = timedelta(hours=1)
+        """How long a verification that passes from now on stays valid."""
+        self.hold: threading.Event | None = None
+        """When set, a verification waits for it."""
+        self.verifications: dict[str, int] = {}
+        self.sent: list[str] = []
+        self.reply: Callable[[str], httpx.Response | None] = lambda _: None
+        asks = httpx.MockTransport(self.pick)
+        unused = httpx.MockTransport(lambda _: pytest.fail("a replica's own transport was used"))
+        for module, name, transport in (
+            (_fetch, "_TRANSPORT", asks),
+            (_fetch, "_ASYNC_TRANSPORT", asks),
+            (_ehbp, "_INNER_TRANSPORT", unused),
+            (_ehbp, "_ASYNC_INNER_TRANSPORT", unused),
+        ):
+            monkeypatch.setattr(module, name, transport)
+        self.transport = GatewayTransport(
+            base_url="https://gateway.example/", model_pins=PINS, user_cache_secret="", _build=self.build
+        )
+        self.async_transport = AsyncGatewayTransport(
+            base_url="https://gateway.example/", model_pins=PINS, user_cache_secret="", _build=self.build_async
+        )
 
-    def test_refreshes_without_blocking(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(_gateway, "CATALOG_REFRESH_INTERVAL", 0.1)
-        catalogs: list[Catalog | None] = [
-            {"old": CatalogEntry("tinfoilsh/old", ("a",))},
-            None,
-            {"new": CatalogEntry("tinfoilsh/new", ("b",))},
+    def pick(self, request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/replica-attestation"
+        exclude = request.url.params.get("exclude")
+        self.asked.append(request)
+        self.picks.append(
+            Pick(
+                request.headers[MODEL_HEADER],
+                request.headers.get("Authorization", ""),
+                request.headers.get(CACHE_PREFIX_HEADER, ""),
+                tuple(exclude.split(",")) if exclude else (),
+            )
+        )
+        label = self.answers[min(len(self.picks), len(self.answers)) - 1]
+        return response(200, b"document", {SEAL_HEADER: label, **self.named})
+
+    def verify(self, label: str) -> VerifiedFacts:
+        if self.hold is not None:
+            assert self.hold.wait(5)
+        self.verifications[label] = self.verifications.get(label, 0) + 1
+        if label in self.broken:
+            raise AttestationError("replica does not verify")
+        return verification(label, deadline=datetime.now(UTC) + self.lifetime)
+
+    def answer(self, label: str) -> httpx.MockTransport:
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.sent.append(request.headers[SEAL_HEADER])
+            return self.reply(label) or response(204)
+
+        return httpx.MockTransport(handler)
+
+    def build(self, replica: _Replica) -> ReplicaTransport:
+        keyed = AttestedTransport(fake_enclave(lambda: self.verify(replica.host), host=replica.host), EHBPMode())
+        return ReplicaTransport(keyed, self.answer(replica.host))
+
+    def build_async(self, replica: _Replica) -> AsyncReplicaTransport:
+        enclave = fake_enclave(lambda: self.verify(replica.host), host=replica.host)
+        return AsyncReplicaTransport(AsyncAttestedTransport(enclave, AsyncEHBPMode()), self.answer(replica.host))
+
+    def files(self, authorization: str = "", prefix: str = "") -> httpx.Request:
+        """A request for ``MODEL`` with the credential and the cache prefix."""
+        headers = {MODEL_HEADER: MODEL}
+        if authorization:
+            headers["Authorization"] = authorization
+        if prefix:
+            headers[CACHE_PREFIX_HEADER] = prefix
+        return httpx.Request("GET", "https://gateway.example/v1/files", headers=headers)
+
+    def request(self, authorization: str = "", prefix: str = "") -> str:
+        """Sends ``files`` and returns the label of the replica that answered it."""
+        assert self.transport.handle_request(self.files(authorization, prefix)).status_code == 204
+        return self.sent[-1]
+
+    async def request_async(self, authorization: str = "", prefix: str = "") -> str:
+        reply = await self.async_transport.handle_async_request(self.files(authorization, prefix))
+        assert reply.status_code == 204
+        return self.sent[-1]
+
+
+class TestGatewaySelects:
+    def test_the_gateway_names_a_callers_first_replica(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        gateway = SelectingGateway(monkeypatch, "first")
+        assert gateway.request("Bearer one", "prefix") == "first"
+        assert gateway.picks == [Pick(MODEL, "Bearer one", "prefix", ())], (
+            "the gateway is asked with what it routes a request by"
+        )
+        for name, value in attestation_headers().items():
+            assert gateway.asked[0].headers[name] == value
+        assert len(bytes.fromhex(gateway.asked[0].url.params["nonce"])) == NONCE_SIZE
+        assert gateway.verifications == {"first": 1}, "the replica is verified from the answer, before the request"
+
+        for prefix in ("prefix", "another prefix", ""):
+            assert gateway.request("Bearer one", prefix) == "first"
+        assert len(gateway.picks) == 1, "a caller with a replica asks for no other"
+
+        assert gateway.request("Bearer two", "prefix") == "first"
+        assert gateway.picks[1] == Pick(MODEL, "Bearer two", "prefix", ()), "each credential has its own replicas"
+        assert gateway.verifications == {"first": 1}, "a replica that already verified is not verified again"
+
+        gateway.transport.ensure_verified(MODEL)
+        assert gateway.picks[2] == Pick(MODEL, "", "", ()), "a verification that no request started has no caller"
+        for name in ("Authorization", CACHE_PREFIX_HEADER):
+            assert name not in gateway.asked[2].headers, "no credential or prefix is invented"
+        assert len({asked.url.params["nonce"] for asked in gateway.asked}) == 3, "each ask has a fresh nonce"
+        assert [(v.host, v.reference, v.pinned_model) for v in gateway.transport.replicas()] == [
+            ("first", "tinfoil-inference/test", MODEL)
         ]
-        release = threading.Semaphore(0)
-        fetches = 0
 
-        def fetch(timeout: TimeoutTypes) -> Catalog:
-            nonlocal fetches
-            fetches += 1
-            current = catalogs[fetches - 1]
-            release.acquire(timeout=5)
-            if current is None:
-                raise network_error("gateway unavailable")
-            return current
+    def test_a_client_keeps_the_replicas_the_gateway_moves_it_to(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        gateway = SelectingGateway(monkeypatch, "first")
+        gateway.reply = lambda label: seal_mismatch("second") if label == "first" else None
+        assert gateway.request("Bearer one", "moved") == "second"
+        assert gateway.sent == ["first", "second"], "the request is sealed again to the replica the gateway names"
 
-        cache = _CatalogCache(fetch)
-        release.release()
-        assert "old" in cache.get(5.0)
-        assert "old" in cache.get(5.0)
-        assert fetches == 1, "a catalog is kept for the refresh interval"
-        time.sleep(0.15)
-        assert "old" in cache.get(5.0), "a stale catalog is returned while it refreshes"
-        assert "old" in cache.get(5.0)
-        assert fetches == 2, "a use during a refresh starts no second fetch"
-        release.release()
-        time.sleep(0.05)
-        assert "old" in cache.get(5.0), "a failed refresh keeps the last catalog"
-        time.sleep(0.15)
-        assert "old" in cache.get(5.0)
-        release.release()
-        time.sleep(0.05)
-        assert "new" in cache.get(5.0), "the gateway's catalog is refreshed"
-        assert fetches == 3
+        gateway.reply = lambda _: None
+        assert gateway.request("Bearer one", "moved") == "second", "a prefix stays on the replica it was moved to"
+        for prefix in ("p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"):
+            assert gateway.request("Bearer one", prefix) == rank(("first", "second"), prefix, "")[0], (
+                "another prefix goes to its own first of the replicas known"
+            )
+        assert len(gateway.picks) == 1, "replicas learnt from the gateway's answers need no new ask"
 
-    def test_close_drops_a_late_refresh(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A refresh in flight when the cache is closed finishes on its own, but its catalog is not kept and no
-        further refresh starts."""
-        monkeypatch.setattr(_gateway, "CATALOG_REFRESH_INTERVAL", 0.0)
-        release = threading.Semaphore(0)
-        fetches = 0
+    def test_a_replica_that_fails_verification_is_left_out_of_the_next_answer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway = SelectingGateway(monkeypatch, "bad", "worse", "good")
+        gateway.broken = {"bad", "worse"}
+        assert gateway.request("Bearer one") == "good"
+        assert [pick.exclude for pick in gateway.picks] == [(), ("bad",), ("bad", "worse")]
+        assert len({asked.url.params["nonce"] for asked in gateway.asked}) == 3, "each ask has a fresh nonce"
+        assert gateway.sent == ["good"], "nothing is sent to a replica that failed verification"
 
-        def fetch(timeout: TimeoutTypes) -> Catalog:
-            nonlocal fetches
-            fetches += 1
-            release.acquire(timeout=5)
-            return {"old": CatalogEntry("tinfoilsh/old", ("a",))} if fetches == 1 else catalog()
+        never = SelectingGateway(monkeypatch, "bad")
+        never.broken = {"bad"}
+        with pytest.raises(AttestationError, match="replica does not verify"):
+            never.transport.handle_request(never.files())
+        assert len(never.picks) == MAX_PICK_ATTEMPTS, "the gateway is asked a bounded number of times"
+        assert never.sent == []
 
-        cache = _CatalogCache(fetch)
-        release.release()
-        assert "old" in cache.get(5.0)
-        assert "old" in cache.get(5.0), "the interval has passed, so this use starts a refresh"
-        inflight = cache._inflight
-        assert inflight is not None
-        cache.close()
-        release.release()
-        assert inflight.wait(5)
-        assert fetches == 2
-        assert "old" in cache.get(5.0), "the late result was dropped and no refresh starts after close"
-        assert cache._inflight is None
-        assert fetches == 2
+    def test_a_known_replica_that_no_longer_verifies_is_replaced(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        gateway = SelectingGateway(monkeypatch, "first", "second")
+        gateway.lifetime = timedelta(seconds=0.2)
+        assert gateway.request("Bearer one", "prefix") == "first"
+        gateway.broken = {"first"}
+        gateway.lifetime = timedelta(hours=1)
+        assert gateway.request("Bearer one", "prefix") == "first", "a valid verification is not made again"
 
-    @pytest.mark.asyncio
-    async def test_async_close_drops_a_late_refresh(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(_gateway, "CATALOG_REFRESH_INTERVAL", 0.0)
-        release = asyncio.Event()
-        fetches = 0
+        time.sleep(0.25)
+        assert gateway.request("Bearer one", "prefix") == "second", (
+            "a replica whose verification ran out and fails is given up for a new one"
+        )
+        assert len(gateway.picks) == 2
+        assert gateway.request("Bearer one", "prefix") == "second"
+        assert len(gateway.picks) == 2, "the replica given up is not asked about again"
 
-        async def fetch(_: TimeoutTypes) -> Catalog:
-            nonlocal fetches
-            fetches += 1
-            if fetches == 1:
-                return {"old": CatalogEntry("tinfoilsh/old", ("a",))}
-            await release.wait()
-            return catalog()
+    def test_reverify_moves_on_from_a_replica_that_loses_its_verification(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway = SelectingGateway(monkeypatch, "first", "second")
+        assert facts_of(gateway.transport.ensure_verified(MODEL)).code_tag == "first"
 
-        cache = _AsyncCatalogCache(fetch)
-        assert "old" in await cache.get(5.0)
-        assert "old" in await cache.get(5.0), "the interval has passed, so this use starts a refresh"
-        inflight = cache._inflight
-        assert inflight is not None
-        await asyncio.sleep(0)
-        assert fetches == 2, "the refresh is in flight, waiting on its fetch"
-        cache.close()
-        with pytest.raises(asyncio.CancelledError):
-            await inflight
-        assert inflight.cancelled(), "a refresh cancelled at its await ends cancelled rather than finishing"
-        release.set()
-        assert "old" in await cache.get(5.0), "a cancelled refresh changes nothing and no refresh starts after close"
-        assert cache._inflight is None
-        assert fetches == 2
-        past_cancel = _AsyncCatalogCache(fetch)
-        past_cancel._catalog = {"old": CatalogEntry("tinfoilsh/old", ("a",))}
-        past_cancel._closed = True
-        await past_cancel._load(5.0)
-        assert "old" in past_cancel._catalog, "a refresh past its last await finishes and its result is dropped"
+        gateway.broken = {"first"}
+        assert facts_of(gateway.transport.reverify(MODEL)).code_tag == "second", (
+            "a replica whose verification an attestation failure discards is given up for another"
+        )
+        assert len(gateway.picks) == 2, "the gateway is asked for the other replica"
 
-    def test_close_during_the_first_fetch_refuses_its_waiters(self) -> None:
-        """A first fetch that succeeds after close has its catalog dropped, so the callers waiting on it see the
-        closed client, not a catalog or a network failure."""
-        release = threading.Event()
+        gateway.broken = {"first", "second"}
+        gateway.answers = ["second"]
+        with pytest.raises(AttestationError, match="replica does not verify"):
+            gateway.transport.reverify(MODEL)
 
-        def fetch(timeout: TimeoutTypes) -> Catalog:
-            release.wait(5)
-            return catalog()
-
-        cache = _CatalogCache(fetch)
-        results: list[BaseException | Catalog] = []
-
-        def get() -> None:
-            try:
-                results.append(cache.get(5.0))
-            except BaseException as err:
-                results.append(err)
-
-        threads = [threading.Thread(target=get) for _ in range(2)]
+    def test_concurrent_first_requests_verify_their_replica_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        gateway = SelectingGateway(monkeypatch, "first")
+        gateway.hold = threading.Event()
+        answered: list[str] = []
+        threads = [threading.Thread(target=lambda: answered.append(gateway.request("Bearer one"))) for _ in range(4)]
         for thread in threads:
             thread.start()
-        time.sleep(0.05)
-        cache.close()
-        release.set()
+        deadline = time.monotonic() + 5
+        while len(gateway.picks) < len(threads):
+            assert time.monotonic() < deadline, "not every request asked for a replica"
+            time.sleep(0.01)
+        gateway.hold.set()
         for thread in threads:
             thread.join(5)
-        assert len(results) == 2
-        for result in results:
-            assert isinstance(result, ConfigurationError)
-            assert str(result) == CLIENT_CLOSED
-        assert cache._catalog is None, "the late catalog was dropped"
+        assert answered == ["first"] * 4
+        assert gateway.verifications == {"first": 1}, "the requests share one verification of the replica"
+
+    @pytest.mark.parametrize(
+        ("named", "error", "message"),
+        [
+            ({}, ConfigurationError, 'model "test-model" has no valid bare tinfoil-inference/ project'),
+            ({REPO_HEADER: "tinfoilsh/test"}, ConfigurationError, "has no valid bare tinfoil-inference/ project"),
+            ({PROJECT_HEADER: "tinfoil-inference/test@v1"}, ConfigurationError, "has no valid bare"),
+            (
+                {PROJECT_HEADER: "tinfoil-inference/other"},
+                AttestationError,
+                'expected project "tinfoil-inference/test", gateway offered "tinfoil-inference/other"',
+            ),
+        ],
+        ids=["no project", "a repository alone", "a project with a revision", "another project"],
+    )
+    def test_an_answer_that_the_pin_refuses_verifies_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, named: dict[str, str], error: type[TinfoilError], message: str
+    ) -> None:
+        gateway = SelectingGateway(monkeypatch, "first")
+        gateway.named = named
+        with pytest.raises(error, match=message):
+            gateway.transport.handle_request(gateway.files("Bearer one"))
+        with pytest.raises(error, match=message):
+            gateway.transport.ensure_verified(MODEL)
+        assert len(gateway.picks) == 2, "the answer is not asked for again"
+        assert gateway.verifications == {}, "the answer's document is not verified"
+        assert gateway.sent == [], "and nothing is sealed"
+        assert gateway.transport.replicas() == []
+
+    def test_an_unpinned_model_is_verified_against_the_project_the_gateway_names(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway = SelectingGateway(monkeypatch, "first")
+        gateway.named = {PROJECT_HEADER: "tinfoil-inference/unpinned", REPO_HEADER: "tinfoilsh/unpinned"}
+        request = httpx.Request("GET", "https://gateway.example/v1/files", headers={MODEL_HEADER: "unpinned"})
+        assert gateway.transport.handle_request(request).status_code == 204
+        assert [(v.host, v.reference, v.pinned_model) for v in gateway.transport.replicas()] == [
+            ("first", "tinfoil-inference/unpinned", "unpinned")
+        ]
+        gateway.named = {REPO_HEADER: "tinfoilsh/started"}
+        started = httpx.Request("GET", "https://gateway.example/v1/files", headers={MODEL_HEADER: "started"})
+        with pytest.raises(ConfigurationError, match='model "started" is not pinned'):
+            gateway.transport.handle_request(started)
+        assert gateway.sent == ["first"], "a model that the gateway starts to serve without a project is refused"
+
+    def test_a_request_for_the_model_list_goes_to_the_gateway_as_it_is(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        models = b'{"object":"list","data":[]}'
+        listed = Recorder(lambda _: response(200, models, {"Content-Type": "application/json"}))
+        monkeypatch.setattr(_gateway, "_MODELS_TRANSPORT", listed.transport)
+        gateway = SelectingGateway(monkeypatch, "first")
+        with_a_catalog = seal_transport(lambda _: pytest.fail("a request for the model list reached a replica"))
+        targets = ("https://gateway.example/v1/models", "https://gateway.example/mount/openai/v1/models?limit=2")
+        for transport in (gateway.transport, with_a_catalog):
+            for target in targets:
+                for headers in ({"Authorization": "Bearer one"}, {}):
+                    reply = transport.handle_request(httpx.Request("GET", target, headers=headers))
+                    assert (reply.status_code, reply.read()) == (200, models), "the gateway's answer is returned"
+                    sent = listed.requests[-1]
+                    assert str(sent.url) == target
+                    assert sent.headers.get("Authorization") == headers.get("Authorization")
+                    for name in (SEAL_HEADER, MODEL_HEADER, CACHE_PREFIX_HEADER, ENCLAVE_URL_HEADER):
+                        assert name not in sent.headers, "nothing is sealed, so no replica is named"
+        assert len(listed.requests) == 8
+        assert gateway.picks == [], "the gateway is asked for no replica"
+
+        for method, target in (
+            ("GET", "https://gateway.example/v1/models/some-model"),
+            ("GET", "https://gateway.example/v1/modelsets"),
+            ("POST", "https://gateway.example/v1/models"),
+        ):
+            request = httpx.Request(method, target, headers={MODEL_HEADER: MODEL})
+            assert gateway.transport.handle_request(request).status_code == 204
+        assert len(listed.requests) == 8, "any other request goes to a replica"
+        assert gateway.sent == ["first"] * 3
+
+        upgrade = httpx.Request("GET", targets[0], headers={"Upgrade": "websocket"})
+        with pytest.raises(ConfigurationError, match="WebSocket"):
+            gateway.transport.handle_request(upgrade)
+        gateway.transport.close()
+        with pytest.raises(ConfigurationError, match=CLIENT_CLOSED):
+            gateway.transport.handle_request(httpx.Request("GET", targets[0]))
+
+    def test_a_catalog_keeps_the_gateway_from_being_asked(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(_fetch, "_TRANSPORT", httpx.MockTransport(lambda _: pytest.fail("the gateway was asked")))
+        sent: list[tuple[str, str]] = []
+
+        def connect(host: str) -> httpx.BaseTransport:
+            def handler(request: httpx.Request) -> httpx.Response:
+                sent.append((request.headers.get("Authorization", ""), request.headers[SEAL_HEADER]))
+                return response(204)
+
+            return httpx.MockTransport(handler)
+
+        hosts = ("a.example", "b.example", "c.example")
+        seal = seal_transport(connect, catalog_entries=catalog(hosts))
+        for authorization in ("Bearer one", "Bearer two", ""):
+            headers = {MODEL_HEADER: MODEL, CACHE_PREFIX_HEADER: "prefix", "Authorization": authorization}
+            seal.handle_request(httpx.Request("GET", "https://gateway.example/v1/files", headers=headers))
+        first = rank(hosts, "prefix", "")[0]
+        assert sent == [("Bearer one", first), ("Bearer two", first), ("", first)], (
+            "every credential's replicas are the entry's hosts"
+        )
+        seal.ensure_verified(MODEL)
+
+    def test_a_sealed_request_carries_no_expect_header(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen: list[httpx.Headers] = []
+        gateway = SelectingGateway(monkeypatch, "first")
+        gateway.reply = lambda label: seal_mismatch("second") if label == "first" else None
+
+        def record(request: httpx.Request) -> httpx.Response:
+            seen.append(request.headers)
+            return gateway.reply(request.headers[SEAL_HEADER]) or response(204)
+
+        monkeypatch.setattr(gateway, "answer", lambda _: httpx.MockTransport(record))
+        request = httpx.Request(
+            "POST",
+            "https://gateway.example/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            content=b'{"model":"test-model","messages":[{"role":"user","content":"' + LONG.encode() + b'"}]}',
+        )
+        assert gateway.transport.handle_request(request).status_code == 204
+        assert [headers[SEAL_HEADER] for headers in seen] == ["first", "second"]
+        for headers in seen:
+            assert "Expect" not in headers, "the client asks for no leave to send its body"
+
+
+class TestFetchReplica:
+    NONCE = b"n" * NONCE_SIZE
+    CALLER = _Caller("m", "Bearer key")
+    LABEL = "0123456789abcdef0123456789abcdef"
+
+    def test_asks_the_gateway_and_reads_its_answer(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        answer = {SEAL_HEADER: self.LABEL, PROJECT_HEADER: "tinfoil-inference/m"}
+        recorder = Recorder(lambda _: response(200, b"document", answer))
+        monkeypatch.setattr(_fetch, "_TRANSPORT", recorder.transport)
+        label, entry, document = fetch_replica(
+            "https://gateway.example/mount/", self.CALLER, "prefix", self.NONCE, ["a", "b.example:8443"]
+        )
+        asked = recorder.requests[-1]
+        root = "https://gateway.example/mount/replica-attestation?nonce=" + self.NONCE.hex()
+        assert str(asked.url) == root + "&exclude=a,b.example%3A8443"
+        assert (asked.headers[MODEL_HEADER], asked.headers["Authorization"], asked.headers[CACHE_PREFIX_HEADER]) == (
+            "m",
+            "Bearer key",
+            "prefix",
+        )
+        for name, value in attestation_headers().items():
+            assert asked.headers[name] == value
+        assert label == self.LABEL
+        assert entry == CatalogEntry(project="tinfoil-inference/m", hosts=(self.LABEL,))
+        assert document == b"document"
+
+        recorder.handler = lambda _: response(200, b"document", {**answer, REPO_HEADER: "tinfoilsh/m"})
+        _, entry, _ = fetch_replica("https://gateway.example", _Caller("m"), "", self.NONCE, [])
+        asked = recorder.requests[-1]
+        assert str(asked.url) == "https://gateway.example/replica-attestation?nonce=" + self.NONCE.hex()
+        assert "Authorization" not in asked.headers, "no credential is invented for a caller without one"
+        assert CACHE_PREFIX_HEADER not in asked.headers
+        assert entry == CatalogEntry("tinfoilsh/m", (self.LABEL,), "tinfoil-inference/m")
+
+    @pytest.mark.parametrize(
+        ("answer", "message"),
+        [
+            (httpx.Response(200, content=b"document"), "named 0 replicas"),
+            (httpx.Response(200, headers=[(SEAL_HEADER, "a"), (SEAL_HEADER, "b")], content=b"document"), "named 2"),
+            (httpx.Response(200, headers={SEAL_HEADER: "a/b"}, content=b"document"), "invalid label"),
+            (httpx.Response(200, headers={SEAL_HEADER: "https://a.example"}, content=b"document"), "invalid label"),
+            (httpx.Response(503, headers={SEAL_HEADER: "a"}), "503"),
+        ],
+        ids=["no label", "two labels", "a path", "a URL", "an error status"],
+    )
+    def test_refuses_an_answer_that_names_no_replica(
+        self, monkeypatch: pytest.MonkeyPatch, answer: httpx.Response, message: str
+    ) -> None:
+        monkeypatch.setattr(_fetch, "_TRANSPORT", httpx.MockTransport(lambda _: answer))
+        with pytest.raises(NetworkError, match=message):
+            fetch_replica("https://gateway.example/", self.CALLER, "", self.NONCE, [])
+
+    def test_a_model_that_the_gateway_does_not_serve_is_the_callers_to_fix(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_fetch, "_TRANSPORT", httpx.MockTransport(lambda _: response(404)))
+        with pytest.raises(ConfigurationError, match='model "m" is not served by the gateway') as err:
+            fetch_replica("https://gateway.example/", self.CALLER, "", self.NONCE, [])
+        assert isinstance(err.value.__cause__, NetworkError)
+        with pytest.raises(ConfigurationError, match="nonce must be 32 bytes"):
+            fetch_replica("https://gateway.example/", self.CALLER, "", self.NONCE[:8], [])
+
+    def test_a_redirect_off_the_gateway_carries_no_credential(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "gateway.example":
+                return response(302, headers={"Location": "https://elsewhere.example/replica-attestation"})
+            return response(200, b"document", {SEAL_HEADER: self.LABEL})
+
+        recorder = Recorder(handler)
+        monkeypatch.setattr(_fetch, "_TRANSPORT", recorder.transport)
+        fetch_replica("https://gateway.example/", self.CALLER, "prefix", self.NONCE, [])
+        assert [request.url.host for request in recorder.requests] == ["gateway.example", "elsewhere.example"]
+        assert "Authorization" not in recorder.requests[1].headers
 
     @pytest.mark.asyncio
-    async def test_async_close_during_the_first_fetch_refuses_its_waiters(self) -> None:
-        """Close cancels the first fetch, and the callers waiting on it see the closed client rather than the
-        cancellation; a caller's own cancellation still ends only its wait, and the fetch goes on."""
-        started = asyncio.Event()
-        release = asyncio.Event()
-        fetches = 0
+    async def test_async(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        answer = {SEAL_HEADER: self.LABEL, PROJECT_HEADER: "tinfoil-inference/m"}
+        recorder = Recorder(lambda _: response(200, b"document", answer))
+        monkeypatch.setattr(_fetch, "_ASYNC_TRANSPORT", recorder.async_transport)
+        label, entry, document = await fetch_replica_async(
+            "https://gateway.example/mount", self.CALLER, "prefix", self.NONCE, ["a"]
+        )
+        asked = recorder.requests[-1]
+        root = "https://gateway.example/mount/replica-attestation?nonce=" + self.NONCE.hex()
+        assert str(asked.url) == root + "&exclude=a"
+        assert (asked.headers[MODEL_HEADER], asked.headers["Authorization"], asked.headers[CACHE_PREFIX_HEADER]) == (
+            "m",
+            "Bearer key",
+            "prefix",
+        )
+        assert (label, entry, document) == (
+            self.LABEL,
+            CatalogEntry(project="tinfoil-inference/m", hosts=(self.LABEL,)),
+            b"document",
+        )
+        recorder.handler = lambda _: response(404)
+        with pytest.raises(ConfigurationError, match='model "m" is not served by the gateway'):
+            await fetch_replica_async("https://gateway.example/", self.CALLER, "", self.NONCE, [])
+        recorder.handler = lambda _: response(200, b"document")
+        with pytest.raises(NetworkError, match="named 0 replicas"):
+            await fetch_replica_async("https://gateway.example/", self.CALLER, "", self.NONCE, [])
 
-        async def fetch(_: TimeoutTypes) -> Catalog:
-            nonlocal fetches
-            fetches += 1
-            started.set()
-            await release.wait()
-            return catalog()
 
-        cache = _AsyncCatalogCache(fetch)
-        waiters = [asyncio.create_task(cache.get(5.0)) for _ in range(2)]
-        await started.wait()
-        own = asyncio.create_task(cache.get(5.0))
-        await asyncio.sleep(0)
-        own.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await own
-        assert not waiters[0].done(), "one caller's cancellation leaves the fetch and the other callers alone"
-        cache.close()
-        for waiter in waiters:
-            with pytest.raises(ConfigurationError, match=CLIENT_CLOSED):
-                await waiter
-        assert fetches == 1
-        release.set()
+def test_routes_keep_a_bounded_number_of_callers_and_replicas() -> None:
+    routes = _Routes()
+    caller = _Caller("m")
+    for i in range(MAX_CALLER_REPLICAS + 1):
+        routes.learn(caller, _Replica("r" * (i + 1), "ref", "m"))
+    routes.learn(caller, _Replica("rr", "ref", "m"))
+    known = routes.of(caller)
+    assert len(known) == MAX_CALLER_REPLICAS
+    assert _Replica("r", "ref", "m") not in known, "a full list gives up its oldest replica"
+    routes.forget(caller, _Replica("rr", "ref", "m"))
+    assert _Replica("rr", "ref", "m") not in routes.of(caller)
+    only = _Caller("one")
+    routes.learn(only, _Replica("r", "ref", "one"))
+    routes.forget(only, _Replica("r", "ref", "one"))
+    assert only not in routes._known, "a caller without a replica left takes no place in the table"
 
-    @pytest.mark.asyncio
-    async def test_async_fetch_that_outlives_its_cancellation_refuses_its_waiters(self) -> None:
-        """A fetch that finishes despite the cancellation close sent it has its catalog dropped, and its waiters
-        see the closed client."""
-        release = asyncio.Event()
-
-        async def fetch(_: TimeoutTypes) -> Catalog:
-            with contextlib.suppress(asyncio.CancelledError):
-                await release.wait()
-            return catalog()
-
-        cache = _AsyncCatalogCache(fetch)
-        waiter = asyncio.create_task(cache.get(5.0))
-        await asyncio.sleep(0)
-        cache.close()
-        with pytest.raises(ConfigurationError, match=CLIENT_CLOSED):
-            await waiter
-        assert cache._catalog is None
-
-    def test_close_before_the_first_fetch_fetches_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """An empty cache that is closed refuses its callers instead of starting its first fetch, from the cache
-        and from the transport's ``catalog``."""
-        fetches = 0
-
-        def fetch(timeout: TimeoutTypes) -> Catalog:
-            nonlocal fetches
-            fetches += 1
-            return catalog()
-
-        cache = _CatalogCache(fetch)
-        cache.close()
-        with pytest.raises(ConfigurationError, match=CLIENT_CLOSED):
-            cache.get(5.0)
-        assert fetches == 0
-        monkeypatch.setattr(_gateway, "fetch_catalog", lambda *_, **__: pytest.fail("a closed transport fetched"))
-        seal = GatewayTransport(model_pins=PINS, base_url="https://gateway.example/")
-        seal.close()
-        with pytest.raises(ConfigurationError, match=CLIENT_CLOSED):
-            seal.catalog()
-
-    @pytest.mark.asyncio
-    async def test_async_close_before_the_first_fetch_fetches_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        fetches = 0
-
-        async def fetch(_: TimeoutTypes) -> Catalog:
-            nonlocal fetches
-            fetches += 1
-            return catalog()
-
-        cache = _AsyncCatalogCache(fetch)
-        cache.close()
-        with pytest.raises(ConfigurationError, match=CLIENT_CLOSED):
-            await cache.get(5.0)
-        assert fetches == 0
-        assert cache._inflight is None
-
-        async def fetch_catalog_async(*_: object, **__: object) -> Catalog:
-            pytest.fail("a closed transport fetched")
-
-        monkeypatch.setattr(_gateway, "fetch_catalog_async", fetch_catalog_async)
-        seal = AsyncGatewayTransport(model_pins=PINS, base_url="https://gateway.example/")
-        await seal.aclose()
-        with pytest.raises(ConfigurationError, match=CLIENT_CLOSED):
-            await seal.catalog()
+    for i in range(MAX_CALLERS):
+        routes.learn(_Caller("m", "k" * (i + 1)), _Replica("r", "ref", "m"))
+    assert len(routes._known) == MAX_CALLERS, "a new caller takes the place of one other, not of all"
+    assert routes.of(caller) == (), "the caller that has been known the longest is the one given up"
+    assert routes.of(_Caller("m", "k")) != ()
+    assert "Bearer" not in repr(_Caller("m", "Bearer key")), "a caller's credential is not printed with it"
 
 
 def test_prompts_under_the_floor_are_not_kept_on_one_replica() -> None:
@@ -1567,7 +1777,7 @@ def test_prompts_under_the_floor_are_not_kept_on_one_replica() -> None:
         assert host == rank(hosts, prefix, "")[0], "a long prompt is sent to its prefix's replica"
 
 
-def test_models_and_current_without_network(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_replicas_without_network() -> None:
     entries: Catalog = {
         "pinned": CatalogEntry(project="tinfoil-inference/pinned", hosts=("a.example",)),
         "unpinned": CatalogEntry("tinfoilsh/unpinned", ("b.example",)),
@@ -1579,42 +1789,19 @@ def test_models_and_current_without_network(monkeypatch: pytest.MonkeyPatch) -> 
         model_pins={"pinned": ModelPin(project="tinfoil-inference/pinned@v1")},
         user_cache_secret="test-secret",
     )
-    assert seal.models() == ["pinned", "project"]
     assert seal.replicas() == []
     with pytest.raises(ConfigurationError, match="is not pinned"):
         seal.ensure_verified("unpinned")
 
 
-def test_a_model_that_a_refresh_adds_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A model that a refreshed catalog adds is not served unless it is pinned, and no replica is contacted."""
-    monkeypatch.setattr(_gateway, "CATALOG_REFRESH_INTERVAL", 0)
-    served: list[Catalog] = [{"pinned": CatalogEntry(project="tinfoil-inference/pinned", hosts=("a.example",))}]
-    monkeypatch.setattr(_gateway, "fetch_catalog_at", lambda *_, **__: served[0])
-    seal = GatewayTransport(
-        base_url="https://gateway.example/",
-        model_pins={"pinned": ModelPin(project="tinfoil-inference/pinned")},
-        user_cache_secret="",
-        _build=lambda _: pytest.fail("no replica is contacted for an unpinned model"),
-    )
-    assert seal.models() == ["pinned"]
-    served[0] = {**served[0], "added": CatalogEntry("tinfoilsh/added", ("b.example",))}
-    deadline = time.monotonic() + 5
-    while "added" not in seal.catalog():
-        assert time.monotonic() < deadline, "the catalog was not refreshed"
-        time.sleep(0.01)
-    assert seal.models() == ["pinned"], "a model that a refresh adds is not served unless it is pinned"
-    with pytest.raises(ConfigurationError, match='model "added" is not pinned'):
-        seal.ensure_verified("added")
-    request = httpx.Request(
-        "POST",
-        "https://gateway.example/v1/chat/completions",
-        headers={"Content-Type": "application/json"},
-        content=b'{"model":"added"}',
-    )
-    with pytest.raises(ConfigurationError, match='model "added" is not pinned'):
-        seal.handle_request(request)
-    assert seal.replicas() == []
+def test_a_closed_transport_asks_the_gateway_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_fetch, "_TRANSPORT", httpx.MockTransport(lambda _: pytest.fail("a closed transport asked")))
+    seal = GatewayTransport(model_pins=PINS, base_url="https://gateway.example/")
     seal.close()
+    with pytest.raises(ConfigurationError, match=CLIENT_CLOSED):
+        seal.ensure_verified(MODEL)
+    with pytest.raises(ConfigurationError, match=CLIENT_CLOSED):
+        seal.handle_request(httpx.Request("GET", "https://gateway.example/v1/files", headers={MODEL_HEADER: MODEL}))
 
 
 @pytest.mark.asyncio
@@ -1633,6 +1820,9 @@ async def test_async_gateway_transport() -> None:
             return self.verified
 
         async def ensure_verified(self) -> VerificationReport:
+            return self.verified
+
+        async def ensure_verified_with(self, document: bytes, nonce: bytes) -> VerificationReport:
             return self.verified
 
         async def reverify(self) -> VerificationReport:
@@ -1658,7 +1848,6 @@ async def test_async_gateway_transport() -> None:
         user_cache_secret="test-secret",
         _build=build,
     )
-    assert await seal.models() == [MODEL]
     request = httpx.Request(
         "POST",
         "https://gateway.example/v1/chat/completions",
@@ -1673,5 +1862,51 @@ async def test_async_gateway_transport() -> None:
     assert [v.host for v in seal.replicas()] == [INITIAL, "next.example"]
     await seal.aclose()
     with pytest.raises(ConfigurationError, match="closed"):
-        await seal.models()
+        await seal.ensure_verified(MODEL)
     assert replace(_Replica("a", "r", "m"), host="b") == _Replica("b", "r", "m")
+
+
+@pytest.mark.asyncio
+async def test_async_gateway_selects(monkeypatch: pytest.MonkeyPatch) -> None:
+    gateway = SelectingGateway(monkeypatch, "bad", "first", "second")
+    gateway.broken = {"bad"}
+    assert await gateway.request_async("Bearer one", "prefix") == "first"
+    assert gateway.picks == [Pick(MODEL, "Bearer one", "prefix", ()), Pick(MODEL, "Bearer one", "prefix", ("bad",))]
+    assert gateway.verifications == {"bad": 1, "first": 1}
+    assert gateway.sent == ["first"], "nothing is sent to the replica that failed verification"
+    assert await gateway.request_async("Bearer one", "another prefix") == "first"
+    assert len(gateway.picks) == 2, "a caller with a replica asks for no other"
+
+    gateway.reply = lambda label: seal_mismatch("moved") if label == "first" else None
+    assert await gateway.request_async("Bearer one", "prefix") == "moved"
+    gateway.reply = lambda _: None
+    assert await gateway.request_async("Bearer one", "prefix") == "moved", "a prefix stays where it was moved to"
+    assert len(gateway.picks) == 2, "a replica learnt from a redirect needs no new ask"
+
+    assert facts_of(await gateway.async_transport.ensure_verified(MODEL)).code_tag == "second"
+    assert gateway.picks[2] == Pick(MODEL, "", "", ()), "a verification that no request started has no caller"
+    gateway.broken = {"second"}
+    gateway.answers = ["first"]
+    assert facts_of(await gateway.async_transport.reverify(MODEL)).code_tag == "first", (
+        "a replica that loses its verification is given up for another"
+    )
+
+    models = b'{"object":"list","data":[]}'
+    listed = Recorder(lambda _: response(200, models))
+    monkeypatch.setattr(_gateway, "_ASYNC_MODELS_TRANSPORT", listed.async_transport)
+    asks = len(gateway.picks)
+    listing = httpx.Request("GET", "https://gateway.example/v1/models", headers={"Authorization": "Bearer one"})
+    reply = await gateway.async_transport.handle_async_request(listing)
+    assert (reply.status_code, await reply.aread()) == (200, models)
+    assert listed.requests[0].headers["Authorization"] == "Bearer one"
+    assert SEAL_HEADER not in listed.requests[0].headers
+    assert len(gateway.picks) == asks, "the gateway is asked for no replica"
+
+    await gateway.async_transport.aclose()
+    with pytest.raises(ConfigurationError, match=CLIENT_CLOSED):
+        await gateway.async_transport.handle_async_request(gateway.files())
+
+    concurrent = SelectingGateway(monkeypatch, "first")
+    answered = await asyncio.gather(*(concurrent.request_async("Bearer one") for _ in range(4)))
+    assert answered == ["first"] * 4
+    assert concurrent.verifications == {"first": 1}, "concurrent first requests share one verification"

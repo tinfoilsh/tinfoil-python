@@ -8,11 +8,17 @@ request on, so that a conversation stays on one replica, and
 ``X-Tinfoil-Seal`` names the enclave the body was sealed to. A ``412`` naming
 another enclave is a seal redirect: the named host is verified and the request
 re-sealed to it.
+
+The gateway selects the replica of a caller that knows none: the client asks
+it for one, and the answer carries the replica's attestation document, which
+the client verifies under its own policy before it seals anything. The gateway
+names a replica by a label, which stands where a catalog's host stands and is
+never resolved or connected to. With a caller-supplied catalog the client
+selects among the hosts that the catalog lists, and the gateway is never asked.
 """
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import email.message
 import email.parser
@@ -23,11 +29,11 @@ import json
 import re
 import secrets
 import threading
-import time
 import warnings
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Generic, Protocol, TypeVar
+from urllib.parse import quote
 
 import httpx
 from cryptography.hazmat.primitives import hashes
@@ -48,15 +54,23 @@ from tinfoil._errors import (
     ConfigurationError,
     NetworkError,
     TinfoilError,
+    configuration_error,
     network_error,
 )
 from tinfoil._fetch import (
+    FETCH_TIMEOUT,
+    MAX_DOCUMENT_BYTES,
+    StatusError,
     fetch_document_at,
     fetch_document_at_async,
     get_bounded,
     get_bounded_async,
+    get_bounded_with_headers,
+    get_bounded_with_headers_async,
+    is_authority,
     relay_document_url,
 )
+from tinfoil._sdkinfo import attestation_headers
 from tinfoil._transport import (
     CLIENT_CLOSED,
     NO_ATTEMPT,
@@ -68,7 +82,6 @@ from tinfoil._transport import (
     EHBPMode,
     RetiringTransport,
     UseClientDefault,
-    _cancelling,
 )
 from tinfoil._types import (
     DEFAULT_HTTP_TIMEOUT,
@@ -77,16 +90,17 @@ from tinfoil._types import (
     VerificationAttempt,
     VerificationCheck,
 )
-from tinfoil.verifier import Pin, Policy, VerificationReport, Verifier, parse_reference
+from tinfoil.verifier import NONCE_SIZE, Pin, Policy, VerificationReport, Verifier, parse_reference, random_nonce
 
 DEFAULT_GATEWAY_URL = "https://inference-gateway.tinfoil.sh/"
 """Tinfoil's gateway, the URL that a gateway client uses when none is given: its origin, not the API path."""
 CATALOG_PATH = "/catalog"
 CATALOG_FETCH_TIMEOUT = 10.0
-CATALOG_REFRESH_INTERVAL = 10.0
-"""The gateway lists only replicas passing its health checks and reloads its config every 10 seconds, so a client
-refreshes as often."""
 MAX_CATALOG_BYTES = 2 << 20
+REPLICA_ATTESTATION_PATH = "replica-attestation"
+"""The path, under the gateway's URL, that answers with a replica for a caller and the replica's document."""
+MODELS_PATH = "/models"
+"""Ends the path of a request for the model list."""
 TRUSTED_REPO_OWNER = "tinfoilsh/"
 TRUSTED_PROJECT_NAMESPACE = "tinfoil-inference/"
 """The config registry namespace of Tinfoil's model enclaves, which the client trusts without a pin."""
@@ -94,8 +108,16 @@ TRUSTED_PROJECT_NAMESPACE = "tinfoil-inference/"
 MODEL_HEADER = "X-Tinfoil-Model"
 CACHE_PREFIX_HEADER = "X-Tinfoil-Cache-Prefix"
 SEAL_HEADER = "X-Tinfoil-Seal"
+PROJECT_HEADER = "X-Tinfoil-Project"
+REPO_HEADER = "X-Tinfoil-Repo"
+"""The response headers that name what the replica of a replica attestation answer is verified against."""
 MAX_SEAL_REDIRECTS = 3
 MAX_REROUTED = 1024
+MAX_CALLERS = 1024
+MAX_CALLER_REPLICAS = 64
+"""How many callers' replicas a transport keeps, and how many replicas of each."""
+MAX_PICK_ATTEMPTS = 3
+"""How many replicas a request asks the gateway for while each one fails verification."""
 MAX_MULTIPART_BODY_SIZE = 64 << 20
 
 # The engine's cache salt is derived here: no router sits between a gateway client and the engine.
@@ -113,6 +135,11 @@ CHAT_COMPLETIONS_PATH = "/chat/completions"
 COMPLETIONS_PATH = "/completions"
 RESPONSES_PATH = "/responses"
 LENGTH_PREFIX_BYTES = 4
+
+# The transports a request for the model list goes out over when set; tests point them at a mock. None selects
+# httpx's own.
+_MODELS_TRANSPORT: httpx.BaseTransport | None = None
+_ASYNC_MODELS_TRANSPORT: httpx.AsyncBaseTransport | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,7 +214,7 @@ class ReplicaVerification:
     (``current``), and its last attempt at verification (``last_attempt``)."""
 
     host: str
-    """The replica's host."""
+    """The replica's host in a caller-supplied catalog, or the label that the gateway names it by."""
     models: tuple[str, ...]
     """The models requested through the replica: request labels, not attested identities."""
     reference: str
@@ -714,6 +741,10 @@ class Keyed(Protocol):
 
     def ensure_verified(self, *, timeout: TimeoutTypes | UseClientDefault = ...) -> VerificationReport: ...
 
+    def ensure_verified_with(
+        self, document: bytes, nonce: bytes, *, timeout: TimeoutTypes | UseClientDefault = ...
+    ) -> VerificationReport: ...
+
     def reverify(self, *, timeout: TimeoutTypes | UseClientDefault = ...) -> VerificationReport: ...
 
 
@@ -723,6 +754,8 @@ class AsyncKeyed(Protocol):
     def last_verification_attempt(self) -> VerificationAttempt: ...
 
     async def ensure_verified(self) -> VerificationReport: ...
+
+    async def ensure_verified_with(self, document: bytes, nonce: bytes) -> VerificationReport: ...
 
     async def reverify(self) -> VerificationReport: ...
 
@@ -752,18 +785,171 @@ class AsyncReplicaTransport:
         return await self.chain.handle_async_request(request)
 
 
+@dataclass(frozen=True, slots=True)
+class _Caller:
+    """Who the gateway selects replicas for: the requests for one model under one ``Authorization`` header, since
+    a gateway may serve two credentials from different replicas. The header holds a credential, so it is left out
+    of the caller's representation."""
+
+    model: str
+    authorization: str = field(default="", repr=False)
+
+
+class _Routes:
+    """What a transport knows of a gateway that selects replicas itself: for each caller, the replicas that the
+    gateway named and that verified, oldest first."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._known: dict[_Caller, tuple[_Replica, ...]] = {}
+
+    def of(self, caller: _Caller) -> tuple[_Replica, ...]:
+        """The replicas known for ``caller``."""
+        with self._lock:
+            return self._known.get(caller, ())
+
+    def learn(self, caller: _Caller, replica: _Replica) -> None:
+        """Adds ``replica`` to the replicas known for ``caller``. A full table gives up its oldest caller's
+        replicas, and a caller's full list its oldest replica."""
+        with self._lock:
+            known = self._known.get(caller, ())
+            if replica in known:
+                return
+            if not known and len(self._known) >= MAX_CALLERS:
+                del self._known[next(iter(self._known))]
+            if len(known) >= MAX_CALLER_REPLICAS:
+                known = known[1:]
+            self._known[caller] = (*known, replica)
+
+    def forget(self, caller: _Caller, replica: _Replica) -> None:
+        """Drops ``replica`` from the replicas known for ``caller``."""
+        with self._lock:
+            rest = tuple(known for known in self._known.get(caller, ()) if known != replica)
+            if rest:
+                self._known[caller] = rest
+            else:
+                self._known.pop(caller, None)
+
+
+def replica_attestation_url(gateway_url: str, nonce: bytes, exclude: Sequence[str]) -> str:
+    """Where the gateway at ``gateway_url``, a checked URL, is asked for a replica: ``REPLICA_ATTESTATION_PATH``
+    joined under its path, whether or not that ends with a slash, with ``nonce`` in lowercase hex and, when
+    ``exclude`` is not empty, the excluded labels, each query-escaped and joined by commas. Raises ValueError for a
+    nonce of the wrong size."""
+    if len(nonce) != NONCE_SIZE:
+        raise ValueError(f"nonce must be {NONCE_SIZE} bytes, got {len(nonce)}")
+    url = f"{gateway_url.removesuffix('/')}/{REPLICA_ATTESTATION_PATH}?nonce={nonce.hex()}"
+    if exclude:
+        url += "&exclude=" + ",".join(quote(label, safe="") for label in exclude)
+    return url
+
+
+def _replica_request(
+    gateway_url: str, caller: _Caller, prefix: str, nonce: bytes, exclude: Sequence[str]
+) -> tuple[str, dict[str, str]]:
+    """The URL and the headers that ask the gateway for a replica for ``caller``'s request with ``prefix``: what the
+    gateway routes a request by, and the SDK identity headers. Unlike a relayed attestation fetch it carries the
+    credential, because the gateway selects among the replicas that serve the credential's owner."""
+    try:
+        url = replica_attestation_url(gateway_url, nonce, exclude)
+    except ValueError as err:
+        raise configuration_error(err) from err
+    headers = {**attestation_headers(), MODEL_HEADER: caller.model}
+    if caller.authorization:
+        headers["Authorization"] = caller.authorization
+    if prefix:
+        headers[CACHE_PREFIX_HEADER] = prefix
+    return url, headers
+
+
+def _named_replica(answer: httpx.Headers) -> tuple[str, CatalogEntry]:
+    """The label of the replica that the gateway's ``answer`` names, and the entry to verify it against. A repeated
+    ``SEAL_HEADER`` would name more than one replica for one document."""
+    labels = answer.get_list(SEAL_HEADER)
+    if len(labels) != 1:
+        raise network_error(f"gateway named {len(labels)} replicas in {SEAL_HEADER}")
+    label = labels[0]
+    if not is_authority(label):
+        raise network_error("gateway named a replica by an invalid label: want a host name")
+    return label, CatalogEntry(repo=answer.get(REPO_HEADER, ""), hosts=(label,), project=answer.get(PROJECT_HEADER, ""))
+
+
+def _unserved(err: NetworkError, model: str) -> ConfigurationError | None:
+    """The ConfigurationError for ``err``, the failure of a request for a replica of ``model``, when the gateway
+    answered that it does not serve the model, which is the caller's to fix; None for any other failure."""
+    status = err.__cause__
+    if isinstance(status, StatusError) and status.status_code == httpx.codes.NOT_FOUND:
+        return ConfigurationError(f'model "{model}" is not served by the gateway')
+    return None
+
+
+def fetch_replica(
+    gateway_url: str,
+    caller: _Caller,
+    prefix: str,
+    nonce: bytes,
+    exclude: Sequence[str],
+    *,
+    timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT,
+) -> tuple[str, CatalogEntry, bytes]:
+    """Asks the gateway at ``gateway_url``, a checked URL, for a replica for ``caller``'s request with ``prefix``,
+    leaving out the replicas labelled in ``exclude``, and returns the replica's label, the repository and project
+    to verify it against, and its attestation document for ``nonce``. All of it is untrusted. The fetch has the
+    bounds of an attestation fetch. A model that the gateway does not serve is a ConfigurationError, and any other
+    failure a NetworkError, including a missing, repeated or invalid label."""
+    url, headers = _replica_request(gateway_url, caller, prefix, nonce, exclude)
+    try:
+        document, answer = get_bounded_with_headers(
+            url, timeout=timeout, deadline=None, overall=FETCH_TIMEOUT, max_bytes=MAX_DOCUMENT_BYTES, headers=headers
+        )
+    except NetworkError as err:
+        unserved = _unserved(err, caller.model)
+        if unserved is None:
+            raise
+        raise unserved from err
+    label, entry = _named_replica(answer)
+    return label, entry, document
+
+
+async def fetch_replica_async(
+    gateway_url: str,
+    caller: _Caller,
+    prefix: str,
+    nonce: bytes,
+    exclude: Sequence[str],
+    *,
+    timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT,
+) -> tuple[str, CatalogEntry, bytes]:
+    """``fetch_replica`` on the event loop."""
+    url, headers = _replica_request(gateway_url, caller, prefix, nonce, exclude)
+    try:
+        document, answer = await get_bounded_with_headers_async(
+            url, timeout=timeout, deadline=None, overall=FETCH_TIMEOUT, max_bytes=MAX_DOCUMENT_BYTES, headers=headers
+        )
+    except NetworkError as err:
+        unserved = _unserved(err, caller.model)
+        if unserved is None:
+            raise
+        raise unserved from err
+    label, entry = _named_replica(answer)
+    return label, entry, document
+
+
 class _Shared(Generic[_T]):
     """What the synchronous and asynchronous gateway transports have in common: the policy, the replica
-    transports built so far, and the hosts the gateway rerouted each cache prefix to.
+    transports built so far, the replicas that the gateway named for each caller, and the hosts the gateway
+    rerouted each cache prefix to.
 
-    Replica transports are retained while the catalog lists their host.
+    With a caller-supplied catalog, replica transports are retained while
+    the catalog lists their host.
     Each time the catalog changes, the transports of hosts it no longer
     lists are evicted: they take no new requests and close once their
     responses in flight are done. A host that a seal redirect named but the
     catalog does not list keeps its transport until the catalog next
     changes. A request routed from the previous catalog that reaches an
     evicted transport is refused as retired, and is routed by the current
-    catalog when it is sent again.
+    catalog when it is sent again. When the gateway selects, every replica
+    transport is retained until the client is closed.
     """
 
     def __init__(
@@ -776,6 +962,7 @@ class _Shared(Generic[_T]):
         on_verification_attempt: OnVerificationAttempt | None,
         user_cache_secret: str | None,
         timeout: TimeoutTypes,
+        gateway_selects: bool,
     ) -> None:
         self.policy = _Policy(model_pins, policy)
         self.base_url = base_url
@@ -785,6 +972,8 @@ class _Shared(Generic[_T]):
         self.timeout = timeout
         self.lock = threading.Lock()
         self.enclaves: dict[_Replica, _T] = {}
+        self.routes = _Routes() if gateway_selects else None
+        """What the gateway has named, and None with a caller-supplied catalog."""
         self.rerouted: dict[str, str] = {}
         self.retained_for: Catalog | None = None
 
@@ -800,7 +989,8 @@ class _Shared(Generic[_T]):
             return [self.enclaves.pop(replica) for replica in evicted]
 
     def enclave_for(self, replica: _Replica, *, asynchronous: bool) -> Enclave:
-        """The enclave of ``replica``, whose attestation the gateway relays under its own URL."""
+        """The enclave of ``replica``, whose attestation the gateway relays under its own URL, with the replica's
+        host or label as the relay's ``enclave``."""
         base_url = self.base_url
 
         def relayed(host: str, nonce: bytes, timeout: TimeoutTypes, deadline: float | None) -> bytes:
@@ -835,15 +1025,20 @@ class _Shared(Generic[_T]):
     def resolve(self, model: str, catalog: Catalog) -> tuple[tuple[str, ...], _Replica]:
         return self.policy.resolve(model, catalog)
 
-    def models_of(self, catalog: Catalog) -> list[str]:
-        models: list[str] = []
-        for model in catalog:
-            try:
-                self.policy.resolve(model, catalog)
-            except TinfoilError:
-                continue
-            models.append(model)
-        return sorted(models)
+    def named(self, model: str, label: str, entry: CatalogEntry) -> _Replica:
+        """The replica key of the replica that the gateway named ``label`` for ``model``, verified under the
+        policy that ``entry``, the gateway's answer, resolves to."""
+        _, replica = self.policy.resolve(model, {model: entry})
+        return replace(replica, host=label)
+
+    def known(self, caller: _Caller, prefix: str) -> list[_Replica]:
+        """The replicas that the gateway has named for ``caller``, in the order that a request with ``prefix``
+        tries them."""
+        assert self.routes is not None
+        by_label: dict[str, _Replica] = {}
+        for replica in self.routes.of(caller):
+            by_label.setdefault(replica.host, replica)
+        return [by_label[label] for label in rank(tuple(by_label), prefix, self.rerouted_host(prefix))]
 
     def replicas(self) -> list[ReplicaVerification]:
         """One entry for each retained replica that has been tried, failed replicas included, holding its current
@@ -909,82 +1104,17 @@ def _reroute_failure(err: TinfoilError, host: str) -> TinfoilError:
     return failure
 
 
-class _CatalogCache:
-    """Fetches the catalog on first use and refreshes it on use once ``CATALOG_REFRESH_INTERVAL`` has passed.
-    Concurrent callers share one fetch. Until a fetch succeeds, callers wait for it and a failure is retried on
-    the next use. After that, callers never wait: a stale catalog is returned while a refresh runs in the
-    background, and a failed refresh keeps it for another interval. ``close`` starts no further fetch: an empty
-    cache raises ConfigurationError instead of fetching, a refresh in flight finishes on its own with its result
-    dropped, and a first fetch in flight leaves its waiters with the same ConfigurationError."""
-
-    def __init__(self, fetch: Callable[[TimeoutTypes], Catalog]) -> None:
-        self._fetch = fetch
-        self._lock = threading.Lock()
-        self._catalog: Catalog | None = None
-        self._refresh_at = 0.0
-        self._inflight: threading.Event | None = None
-        self._error: BaseException | None = None
-        self._closed = False
-
-    def close(self) -> None:
-        with self._lock:
-            self._closed = True
-
-    def get(self, timeout: TimeoutTypes) -> Catalog:
-        with self._lock:
-            if self._catalog is not None:
-                if time.monotonic() >= self._refresh_at and self._inflight is None and not self._closed:
-                    # Only this caller starts the refresh; moving the next refresh ahead now keeps later callers
-                    # from starting another before this one finishes.
-                    self._refresh_at = time.monotonic() + CATALOG_REFRESH_INTERVAL
-                    self._inflight = threading.Event()
-                    threading.Thread(target=self._load, args=(timeout, self._inflight), daemon=True).start()
-                return self._catalog
-            inflight = self._inflight
-            owner = inflight is None
-            if inflight is None:
-                if self._closed:
-                    raise ConfigurationError(CLIENT_CLOSED)
-                inflight = self._inflight = threading.Event()
-        if owner:
-            self._load(timeout, inflight)
-        else:
-            inflight.wait()
-        loaded, error, closed = self._loaded()
-        if loaded is not None:
-            return loaded
-        if closed or error is None:
-            # Close dropped the result of the fetch that this caller waited for.
-            raise ConfigurationError(CLIENT_CLOSED)
-        raise error
-
-    def _loaded(self) -> tuple[Catalog | None, BaseException | None, bool]:
-        with self._lock:
-            return self._catalog, self._error, self._closed
-
-    def _load(self, timeout: TimeoutTypes, inflight: threading.Event) -> None:
-        try:
-            catalog = self._fetch(timeout)
-        except BaseException as err:
-            with self._lock:
-                self._error = err
-                if self._catalog is not None:
-                    self._refresh_at = time.monotonic() + CATALOG_REFRESH_INTERVAL
-                self._inflight = None
-            inflight.set()
-            return
-        with self._lock:
-            if not self._closed:
-                self._catalog = catalog
-                self._error = None
-                self._refresh_at = time.monotonic() + CATALOG_REFRESH_INTERVAL
-            self._inflight = None
-        inflight.set()
+def lists_models(request: httpx.Request) -> bool:
+    """Whether ``request`` asks for the model list. Such a request names no model to select a replica of and has no
+    body to seal: the gateway answers it itself, as a router answers it on the router route."""
+    return request.method == "GET" and request.url.path.endswith(MODELS_PATH)
 
 
 class GatewayTransport(httpx.BaseTransport):
     """Seals each request to a verified replica of the model it names. Cache prefixes keep conversations on the
-    same replica across requests."""
+    same replica across requests. ``catalog``, when set, is read on every request, and the transport selects each
+    request's replica among its hosts. With None the gateway selects: the transport asks it for a replica when it
+    knows none for a request. A request for the model list is sent to the gateway as it is."""
 
     def __init__(
         self,
@@ -1008,9 +1138,10 @@ class GatewayTransport(httpx.BaseTransport):
             on_verification_attempt=on_verification_attempt,
             user_cache_secret=user_cache_secret,
             timeout=timeout,
+            gateway_selects=catalog is None,
         )
         self._supplied = catalog
-        self._cache = _CatalogCache(lambda timeout: fetch_catalog_at(base_url, timeout=timeout))
+        self._unsealed: httpx.BaseTransport | None = None
         self._closed = False
 
     @property
@@ -1021,28 +1152,21 @@ class GatewayTransport(httpx.BaseTransport):
     def timeout(self) -> TimeoutTypes:
         return self._shared.timeout
 
-    def catalog(self, timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT) -> Catalog:
-        """The current catalog. Reading it evicts the replica transports of hosts a changed catalog no longer
-        lists."""
-        if self._supplied is not None:
-            catalog = self._supplied()
-        else:
-            catalog = self._cache.get(self._shared.timeout if isinstance(timeout, UseClientDefault) else timeout)
+    def catalog(self) -> Catalog:
+        """The caller's catalog as it is now. Reading it evicts the replica transports of hosts a changed catalog
+        no longer lists."""
+        assert self._supplied is not None
+        catalog = self._supplied()
         for transport in self._shared.evict(catalog):
             transport.chain.retire()
         return catalog
 
-    def models(self, *, timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT) -> list[str]:
-        """The catalog's models that the policy serves, sorted, without verifying replicas. A failed catalog
-        refresh does not fail it; only the first fetch can."""
-        self._check_open()
-        return self._shared.models_of(self.catalog(timeout))
-
     def ensure_verified(
         self, model: str, *, timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT
     ) -> VerificationReport:
-        """The report of a valid verification of a replica serving ``model``. Replicas are tried in a fixed order
-        for the model, so repeated calls verify the same replica while it stays valid."""
+        """The report of a valid verification of a replica serving ``model``. With a catalog, replicas are tried
+        in a fixed order for the model, so repeated calls verify the same replica while it stays valid. When the
+        gateway selects, the replica is one that it gives a caller without a credential."""
         return self._verify_model(model, timeout, force=False)
 
     def reverify(
@@ -1060,8 +1184,27 @@ class GatewayTransport(httpx.BaseTransport):
 
     def _verify_model(self, model: str, timeout: TimeoutTypes | UseClientDefault, *, force: bool) -> VerificationReport:
         self._check_open()
-        hosts, replica = self._shared.resolve(model, self.catalog(timeout))
         failure: TinfoilError | None = None
+        routes = self._shared.routes
+        if routes is not None:
+            # No request, so no caller: a replica that the gateway gives a caller without a credential.
+            caller = _Caller(model)
+            for _ in range(MAX_PICK_ATTEMPTS):
+                replica, selected = self._candidate(caller, "", timeout)
+                if not force:
+                    return selected.keyed.ensure_verified(timeout=timeout)
+                try:
+                    return selected.keyed.reverify(timeout=timeout)
+                except TinfoilError as err:
+                    # As with a catalog: a failure that keeps a valid verification is the outcome, and one that
+                    # discards it moves on to another replica.
+                    if selected.keyed.current_verification() is not None:
+                        raise
+                    failure = err
+                    routes.forget(caller, replica)
+            assert failure is not None
+            raise failure
+        hosts, replica = self._shared.resolve(model, self.catalog())
         for host in rank(hosts, model, ""):
             transport: ReplicaTransport | None = None
             try:
@@ -1083,25 +1226,15 @@ class GatewayTransport(httpx.BaseTransport):
         # Each replica's transport makes the same check; making it here refuses a request before the catalog is
         # read or a replica verified.
         check_ehbp(request)
+        if lists_models(request):
+            return self._models_transport().handle_request(request)
         content = _buffered(request)
         prepared = prepare(request.method, request.url.path, request.headers, content, self._shared.secret)
         request = _prepared_request(request, prepared)
-        model = request.headers.get(MODEL_HEADER, "")
-        hosts, replica = self._shared.resolve(model, self.catalog())
+        caller = _Caller(request.headers.get(MODEL_HEADER, ""), request.headers.get("Authorization", ""))
         can_replay = replayable(request)
         prefix = request.headers.get(CACHE_PREFIX_HEADER, "")
-        transport: ReplicaTransport | None = None
-        failure: TinfoilError | None = None
-        for host in rank(hosts, prefix, self._shared.rerouted_host(prefix)):
-            replica = replace(replica, host=host)
-            try:
-                transport = self._verified(replica, USE_CLIENT_DEFAULT)[0]
-                break
-            except TinfoilError as err:
-                failure = err
-        if transport is None:
-            assert failure is not None
-            raise failure
+        replica, transport = self._candidate(caller, prefix, USE_CLIENT_DEFAULT)
         redirects = 0
         while True:
             response = transport.handle_request(_sealed(request, replica.host))
@@ -1120,19 +1253,31 @@ class GatewayTransport(httpx.BaseTransport):
             except TinfoilError as err:
                 raise _reroute_failure(err, routed) from err
             self._shared.remember(prefix, routed)
+            if self._shared.routes is not None:
+                self._shared.routes.learn(caller, replica)
 
     def close(self) -> None:
         with self._shared.lock:
             self._closed = True
             transports = list(self._shared.enclaves.values())
             self._shared.enclaves = {}
-        self._cache.close()
+            unsealed, self._unsealed = self._unsealed, None
         for transport in transports:
             transport.chain.close()
+        if unsealed is not None:
+            unsealed.close()
 
     def _check_open(self) -> None:
         if self._closed:
             raise ConfigurationError(CLIENT_CLOSED)
+
+    def _models_transport(self) -> httpx.BaseTransport:
+        """The transport that a request for the model list goes out over, which is created on first use."""
+        with self._shared.lock:
+            self._check_open()
+            if self._unsealed is None:
+                self._unsealed = _MODELS_TRANSPORT if _MODELS_TRANSPORT is not None else httpx.HTTPTransport()
+            return self._unsealed
 
     def _transport(self, replica: _Replica) -> ReplicaTransport:
         with self._shared.lock:
@@ -1158,79 +1303,63 @@ class GatewayTransport(httpx.BaseTransport):
         transport = self._transport(replica)
         return transport, transport.keyed.ensure_verified(timeout=timeout)
 
+    def _candidate(
+        self, caller: _Caller, prefix: str, timeout: TimeoutTypes | UseClientDefault
+    ) -> tuple[_Replica, ReplicaTransport]:
+        """A verified replica for ``caller``'s request with ``prefix``, and the replica's transport. From a
+        catalog it is the first of the model's hosts, in the prefix's order, that verifies. When the gateway
+        selects, it is the first that verifies of the replicas that the gateway has named for ``caller``, in the
+        same order, and with none of those the replica that the gateway selects. A replica of the caller's that
+        no longer verifies is forgotten for that caller."""
+        routes = self._shared.routes
+        if routes is None:
+            hosts, replica = self._shared.resolve(caller.model, self.catalog())
+            failure: TinfoilError | None = None
+            for host in rank(hosts, prefix, self._shared.rerouted_host(prefix)):
+                replica = replace(replica, host=host)
+                try:
+                    return replica, self._verified(replica, timeout)[0]
+                except TinfoilError as err:
+                    failure = err
+            assert failure is not None
+            raise failure
+        for replica in self._shared.known(caller, prefix):
+            try:
+                return replica, self._verified(replica, timeout)[0]
+            except TinfoilError:
+                routes.forget(caller, replica)
+        return self._picked(caller, prefix, timeout)
 
-class _AsyncCatalogCache:
-    """``_CatalogCache`` on the event loop. ``close`` also cancels a fetch in flight at its next await, which
-    ends its task cancelled and its waiters with the closed client's ConfigurationError; one past its last await
-    finishes, and its result is dropped."""
-
-    def __init__(self, fetch: Callable[[TimeoutTypes], Awaitable[Catalog]]) -> None:
-        self._fetch = fetch
-        self._catalog: Catalog | None = None
-        self._refresh_at = 0.0
-        self._inflight: asyncio.Task[None] | None = None
-        self._error: BaseException | None = None
-        self._closed = False
-
-    async def get(self, timeout: TimeoutTypes) -> Catalog:
-        if self._catalog is not None:
-            if time.monotonic() >= self._refresh_at and self._inflight is None and not self._closed:
-                self._refresh_at = time.monotonic() + CATALOG_REFRESH_INTERVAL
-                self._start(timeout)
-            return self._catalog
-        if self._inflight is None:
-            if self._closed:
-                raise ConfigurationError(CLIENT_CLOSED)
-            self._start(timeout)
-        inflight = self._inflight
-        assert inflight is not None
-        try:
-            # The fetch runs in its own task, so this caller's cancellation ends only its wait.
-            await asyncio.shield(inflight)
-        except asyncio.CancelledError:
-            if inflight.cancelled() and self._closed and not _cancelling():
-                # The wait ended because close cancelled the fetch, not because this caller was cancelled.
-                raise ConfigurationError(CLIENT_CLOSED) from None
-            raise
-        loaded, error, closed = self._loaded()
-        if loaded is not None:
-            return loaded
-        if closed or error is None:
-            raise ConfigurationError(CLIENT_CLOSED)
-        raise error
-
-    def _loaded(self) -> tuple[Catalog | None, BaseException | None, bool]:
-        return self._catalog, self._error, self._closed
-
-    def _start(self, timeout: TimeoutTypes) -> None:
-        task = asyncio.create_task(self._load(timeout))
-        self._inflight = task
-        task.add_done_callback(self._done)
-
-    def _done(self, task: asyncio.Task[None]) -> None:
-        if self._inflight is task:
-            self._inflight = None
-        if not task.cancelled():
-            task.exception()
-
-    async def _load(self, timeout: TimeoutTypes) -> None:
-        try:
-            catalog = await self._fetch(timeout)
-        except Exception as err:
-            self._error = err
-            if self._catalog is not None:
-                self._refresh_at = time.monotonic() + CATALOG_REFRESH_INTERVAL
-            return
-        if self._closed:
-            return
-        self._catalog = catalog
-        self._error = None
-        self._refresh_at = time.monotonic() + CATALOG_REFRESH_INTERVAL
-
-    def close(self) -> None:
-        self._closed = True
-        if self._inflight is not None:
-            self._inflight.cancel()
+    def _picked(
+        self, caller: _Caller, prefix: str, timeout: TimeoutTypes | UseClientDefault
+    ) -> tuple[_Replica, ReplicaTransport]:
+        """Asks the gateway for a replica for ``caller``'s request with ``prefix`` and returns it once its
+        attestation document, which comes with the answer, verifies under the policy resolved for the model. A
+        replica that fails is left out of the next answer, up to ``MAX_PICK_ATTEMPTS`` answers."""
+        routes = self._shared.routes
+        assert routes is not None
+        fetch_timeout = self._shared.timeout if isinstance(timeout, UseClientDefault) else timeout
+        exclude: list[str] = []
+        failure: TinfoilError | None = None
+        for _ in range(MAX_PICK_ATTEMPTS):
+            self._check_open()
+            nonce = random_nonce()
+            label, entry, document = fetch_replica(
+                self._shared.base_url, caller, prefix, nonce, exclude, timeout=fetch_timeout
+            )
+            replica = self._shared.named(caller.model, label, entry)
+            transport = self._transport(replica)
+            try:
+                # A replica that another caller's requests verified needs no more.
+                transport.keyed.ensure_verified_with(document, nonce, timeout=timeout)
+            except TinfoilError as err:
+                failure = err
+                exclude.append(label)
+                continue
+            routes.learn(caller, replica)
+            return replica, transport
+        assert failure is not None
+        raise failure
 
 
 class AsyncGatewayTransport(httpx.AsyncBaseTransport):
@@ -1258,9 +1387,10 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
             on_verification_attempt=on_verification_attempt,
             user_cache_secret=user_cache_secret,
             timeout=timeout,
+            gateway_selects=catalog is None,
         )
         self._supplied = catalog
-        self._cache = _AsyncCatalogCache(lambda timeout: fetch_catalog_at_async(base_url, timeout=timeout))
+        self._unsealed: httpx.AsyncBaseTransport | None = None
         self._closed = False
 
     @property
@@ -1272,18 +1402,11 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
         return self._shared.timeout
 
     async def catalog(self) -> Catalog:
-        if self._supplied is not None:
-            catalog = self._supplied()
-        else:
-            catalog = await self._cache.get(self._shared.timeout)
+        assert self._supplied is not None
+        catalog = self._supplied()
         for transport in self._shared.evict(catalog):
             await transport.chain.retire()
         return catalog
-
-    async def models(self) -> list[str]:
-        """The catalog's models that the policy serves, sorted, without verifying replicas."""
-        self._check_open()
-        return self._shared.models_of(await self.catalog())
 
     async def ensure_verified(self, model: str) -> VerificationReport:
         """The report of a valid verification of a replica serving ``model``."""
@@ -1299,8 +1422,24 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
 
     async def _verify_model(self, model: str, *, force: bool) -> VerificationReport:
         self._check_open()
-        hosts, replica = self._shared.resolve(model, await self.catalog())
         failure: TinfoilError | None = None
+        routes = self._shared.routes
+        if routes is not None:
+            caller = _Caller(model)
+            for _ in range(MAX_PICK_ATTEMPTS):
+                replica, selected = await self._candidate(caller, "")
+                if not force:
+                    return await selected.keyed.ensure_verified()
+                try:
+                    return await selected.keyed.reverify()
+                except TinfoilError as err:
+                    if selected.keyed.current_verification() is not None:
+                        raise
+                    failure = err
+                    routes.forget(caller, replica)
+            assert failure is not None
+            raise failure
+        hosts, replica = self._shared.resolve(model, await self.catalog())
         for host in rank(hosts, model, ""):
             transport: AsyncReplicaTransport | None = None
             try:
@@ -1318,25 +1457,15 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         self._check_open()
         check_ehbp(request)
+        if lists_models(request):
+            return await self._models_transport().handle_async_request(request)
         content = await _buffered_async(request)
         prepared = prepare(request.method, request.url.path, request.headers, content, self._shared.secret)
         request = _prepared_request(request, prepared)
-        model = request.headers.get(MODEL_HEADER, "")
-        hosts, replica = self._shared.resolve(model, await self.catalog())
+        caller = _Caller(request.headers.get(MODEL_HEADER, ""), request.headers.get("Authorization", ""))
         can_replay = replayable(request)
         prefix = request.headers.get(CACHE_PREFIX_HEADER, "")
-        transport: AsyncReplicaTransport | None = None
-        failure: TinfoilError | None = None
-        for host in rank(hosts, prefix, self._shared.rerouted_host(prefix)):
-            replica = replace(replica, host=host)
-            try:
-                transport = (await self._verified(replica))[0]
-                break
-            except TinfoilError as err:
-                failure = err
-        if transport is None:
-            assert failure is not None
-            raise failure
+        replica, transport = await self._candidate(caller, prefix)
         redirects = 0
         while True:
             response = await transport.handle_async_request(_sealed(request, replica.host))
@@ -1355,18 +1484,29 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
             except TinfoilError as err:
                 raise _reroute_failure(err, routed) from err
             self._shared.remember(prefix, routed)
+            if self._shared.routes is not None:
+                self._shared.routes.learn(caller, replica)
 
     async def aclose(self) -> None:
         self._closed = True
-        self._cache.close()
         transports = list(self._shared.enclaves.values())
         self._shared.enclaves = {}
+        unsealed, self._unsealed = self._unsealed, None
         for transport in transports:
             await transport.chain.aclose()
+        if unsealed is not None:
+            await unsealed.aclose()
 
     def _check_open(self) -> None:
         if self._closed:
             raise ConfigurationError(CLIENT_CLOSED)
+
+    def _models_transport(self) -> httpx.AsyncBaseTransport:
+        if self._unsealed is None:
+            self._unsealed = (
+                _ASYNC_MODELS_TRANSPORT if _ASYNC_MODELS_TRANSPORT is not None else httpx.AsyncHTTPTransport()
+            )
+        return self._unsealed
 
     def _transport(self, replica: _Replica) -> AsyncReplicaTransport:
         transport = self._shared.enclaves.get(replica)
@@ -1386,6 +1526,52 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
     async def _verified(self, replica: _Replica) -> tuple[AsyncReplicaTransport, VerificationReport]:
         transport = self._transport(replica)
         return transport, await transport.keyed.ensure_verified()
+
+    async def _candidate(self, caller: _Caller, prefix: str) -> tuple[_Replica, AsyncReplicaTransport]:
+        """``GatewayTransport._candidate`` on the event loop."""
+        routes = self._shared.routes
+        if routes is None:
+            hosts, replica = self._shared.resolve(caller.model, await self.catalog())
+            failure: TinfoilError | None = None
+            for host in rank(hosts, prefix, self._shared.rerouted_host(prefix)):
+                replica = replace(replica, host=host)
+                try:
+                    return replica, (await self._verified(replica))[0]
+                except TinfoilError as err:
+                    failure = err
+            assert failure is not None
+            raise failure
+        for replica in self._shared.known(caller, prefix):
+            try:
+                return replica, (await self._verified(replica))[0]
+            except TinfoilError:
+                routes.forget(caller, replica)
+        return await self._picked(caller, prefix)
+
+    async def _picked(self, caller: _Caller, prefix: str) -> tuple[_Replica, AsyncReplicaTransport]:
+        """``GatewayTransport._picked`` on the event loop."""
+        routes = self._shared.routes
+        assert routes is not None
+        exclude: list[str] = []
+        failure: TinfoilError | None = None
+        for _ in range(MAX_PICK_ATTEMPTS):
+            self._check_open()
+            nonce = random_nonce()
+            label, entry, document = await fetch_replica_async(
+                self._shared.base_url, caller, prefix, nonce, exclude, timeout=self._shared.timeout
+            )
+            replica = self._shared.named(caller.model, label, entry)
+            transport = self._transport(replica)
+            try:
+                await transport.keyed.ensure_verified_with(document, nonce)
+            except TinfoilError as err:
+                failure = err
+                exclude.append(label)
+                continue
+            routes.learn(caller, replica)
+            return replica, transport
+        assert failure is not None
+        raise failure
 
 
 def _buffered(request: httpx.Request) -> bytes | None:
@@ -1467,10 +1653,14 @@ __all__ = [
     "cache_salt",
     "fetch_catalog",
     "fetch_catalog_async",
+    "fetch_replica",
+    "fetch_replica_async",
+    "lists_models",
     "multipart_model",
     "parse_catalog",
     "prefix_input",
     "prepare",
     "rank",
+    "replica_attestation_url",
     "scope_cache",
 ]
