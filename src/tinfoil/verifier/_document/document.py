@@ -51,6 +51,8 @@ ATTESTATION_V3_FORMAT = "https://tinfoil.sh/predicate/attestation/v3"
 """The v3 attestation document."""
 REPORT_DATA_V1_ALGORITHM = "https://tinfoil.sh/report-data/v1"
 """The REPORT_DATA derivation described in the module docstring."""
+REPORT_DATA_V2_ALGORITHM = "https://tinfoil.sh/report-data/v2"
+"""The REPORT_DATA derivation of a timestamped document, with ``timestamp_nonce`` where the nonce stands."""
 CRYPTO_MATERIAL_V1_FORMAT = "https://tinfoil.sh/crypto-material/v1"
 """The crypto_material section envelope."""
 DEVICE_EVIDENCE_V1_FORMAT = "https://tinfoil.sh/device-evidence/v1"
@@ -95,6 +97,11 @@ that can use MLKEM768-X25519 prefers it to the ``hpke`` key."""
 NONCE_SIZE = 32
 """The required challenge nonce size in bytes."""
 
+# The size of challenge.issued_at in bytes, and the latest time that it may hold: 9999-12-31T23:59:59Z, the last
+# that RFC 3339 writes.
+_ISSUED_AT_SIZE = 8
+_LAST_SECOND_OF_YEAR_9999 = 253402300799
+
 
 class DocumentError(ValueError):
     """A document that fails to parse or is not bound to the caller's nonce."""
@@ -137,8 +144,13 @@ class DeviceEvidenceItem:
 @dataclass(frozen=True, slots=True)
 class _Challenge:
     nonce: str
+    issued_at: str
     report_data: str
     report_data_algorithm: str
+
+    @property
+    def timestamped(self) -> bool:
+        return self.report_data_algorithm == REPORT_DATA_V2_ALGORITHM
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,9 +292,15 @@ class Document:
         """
         return self._report_data if self._bound else None
 
+    def issued_at(self) -> int | None:
+        """The time, in Unix seconds, that a document from ``parse_timestamped`` carries; None for any other."""
+        if not self._bound or not self._challenge.timestamped:
+            return None
+        return int(self._challenge.issued_at, 16)
+
     def _bind(self, expected_nonce: bytes) -> None:
         """Check the challenge bindings against the caller's nonce and record the recomputed REPORT_DATA."""
-        if self._challenge.nonce != expected_nonce.hex():
+        if not self._challenge.timestamped and self._challenge.nonce != expected_nonce.hex():
             raise DocumentError("challenge nonce does not match the expected nonce")
         crypto_hash = hashlib.sha256(self._crypto_material_bytes).digest()
         device_hash = hashlib.sha256(self._device_evidence_bytes).digest()
@@ -290,7 +308,9 @@ class Document:
             raise DocumentError("crypto_material hash does not match cpu_evidence.endorsed.crypto_material_hash")
         if device_hash.hex() != self._endorsed.device_evidence_hash:
             raise DocumentError("device_evidence hash does not match cpu_evidence.endorsed.device_evidence_hash")
-        report_data = compute_report_data(expected_nonce, crypto_hash, device_hash)
+        report_data = _compute_report_data(
+            self._challenge.report_data_algorithm, expected_nonce, crypto_hash, device_hash
+        )
         if report_data.hex() != self._challenge.report_data:
             raise DocumentError("challenge report_data does not match the recomputed value")
         self._report_data = report_data
@@ -309,17 +329,29 @@ def compute_report_data(nonce: bytes, crypto_material_hash: bytes, device_eviden
     SHA-256 over the algorithm URI (a domain-separation label) followed by the three fixed-length 32-byte inputs in
     order, then 32 zero bytes.
     """
+    return _compute_report_data(REPORT_DATA_V1_ALGORITHM, nonce, crypto_material_hash, device_evidence_hash)
+
+
+def _compute_report_data(
+    algorithm: str, nonce: bytes, crypto_material_hash: bytes, device_evidence_hash: bytes
+) -> bytes:
     if len(nonce) != 32 or len(crypto_material_hash) != 32 or len(device_evidence_hash) != 32:
         raise ValueError(
             "report data inputs must be 32 bytes each "
             f"(got {len(nonce)}, {len(crypto_material_hash)}, {len(device_evidence_hash)})"
         )
     digest = hashlib.sha256()
-    digest.update(REPORT_DATA_V1_ALGORITHM.encode("ascii"))
+    digest.update(algorithm.encode("ascii"))
     digest.update(nonce)
     digest.update(crypto_material_hash)
     digest.update(device_evidence_hash)
     return digest.digest() + bytes(32)
+
+
+def timestamp_nonce(issued_at: int) -> bytes:
+    """``issued_at``, in Unix seconds, as the 32 bytes that take the nonce's place: big-endian, zero-padded on the
+    left."""
+    return bytes(NONCE_SIZE - _ISSUED_AT_SIZE) + issued_at.to_bytes(_ISSUED_AT_SIZE, "big")
 
 
 def random_nonce() -> bytes:
@@ -343,7 +375,19 @@ def parse(doc: bytes, expected_nonce: bytes) -> Document:
     if len(expected_nonce) != NONCE_SIZE:
         raise InvalidInputError(f"expected nonce must be {NONCE_SIZE} bytes, got {len(expected_nonce)}")
     document = decode_unbound(doc)
+    if document._challenge.timestamped:
+        raise DocumentError("a timestamped document answers no nonce")
     document._bind(expected_nonce)
+    return document
+
+
+def parse_timestamped(doc: bytes) -> Document:
+    """``parse`` for a timestamped document, which answers no nonce. It does not judge whether the time, which
+    ``issued_at`` returns, is recent enough."""
+    document = decode_unbound(doc)
+    if not document._challenge.timestamped:
+        raise DocumentError("document carries no challenge.issued_at")
+    document._bind(timestamp_nonce(int(document._challenge.issued_at, 16)))
     return document
 
 
@@ -371,7 +415,7 @@ _DOCUMENT_MEMBERS = (
     "collateral_format",
     "collateral",
 )
-_CHALLENGE_MEMBERS = ("nonce", "report_data", "report_data_algorithm")
+_CHALLENGE_MEMBERS = ("nonce", "issued_at", "report_data", "report_data_algorithm")
 _CPU_EVIDENCE_MEMBERS = ("format", "report_base64", "endorsed")
 _ENDORSED_MEMBERS = ("crypto_material_hash", "device_evidence_hash")
 _SECTION_MEMBERS = ("format", "items")
@@ -386,6 +430,7 @@ def _decode(doc: bytes) -> Document:
         raw_challenge = _json.struct(root, "challenge", _CHALLENGE_MEMBERS)
         challenge = _Challenge(
             nonce=_json.string(raw_challenge, "nonce"),
+            issued_at=_json.string(raw_challenge, "issued_at"),
             report_data=_json.string(raw_challenge, "report_data"),
             report_data_algorithm=_json.string(raw_challenge, "report_data_algorithm"),
         )
@@ -407,9 +452,22 @@ def _decode(doc: bytes) -> Document:
     if format_ != ATTESTATION_V3_FORMAT:
         raise DocumentError(f"unsupported document format {format_!r}")
 
-    if challenge.report_data_algorithm != REPORT_DATA_V1_ALGORITHM:
+    if challenge.report_data_algorithm == REPORT_DATA_V1_ALGORITHM:
+        if "issued_at" in raw_challenge:
+            raise DocumentError(
+                f"challenge.issued_at needs challenge.report_data_algorithm {REPORT_DATA_V2_ALGORITHM!r}"
+            )
+        decode_lower_hex("challenge.nonce", challenge.nonce, NONCE_SIZE)
+    elif challenge.report_data_algorithm == REPORT_DATA_V2_ALGORITHM:
+        if "nonce" in raw_challenge:
+            raise DocumentError(
+                f"challenge.report_data_algorithm {REPORT_DATA_V2_ALGORITHM!r} takes no challenge.nonce"
+            )
+        issued_at = decode_lower_hex("challenge.issued_at", challenge.issued_at, _ISSUED_AT_SIZE)
+        if int.from_bytes(issued_at, "big") > _LAST_SECOND_OF_YEAR_9999:
+            raise DocumentError("challenge.issued_at is out of range")
+    else:
         raise DocumentError(f"unsupported challenge.report_data_algorithm {challenge.report_data_algorithm!r}")
-    decode_lower_hex("challenge.nonce", challenge.nonce, NONCE_SIZE)
     decode_lower_hex("challenge.report_data", challenge.report_data, 64)
 
     decode_lower_hex("cpu_evidence.endorsed.crypto_material_hash", endorsed.crypto_material_hash, 32)

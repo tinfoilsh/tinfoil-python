@@ -94,6 +94,25 @@ def build(nonce: bytes, **kwargs: Any) -> tuple[dict[str, Any], bytes]:
     return raw, encode(raw)
 
 
+def build_timestamped(issued_at: int, **kwargs: Any) -> tuple[dict[str, Any], bytes]:
+    """``build`` for a timestamped document, which binds ``issued_at`` (Unix seconds) in place of a nonce."""
+    raw = build_raw(test_nonce(), **kwargs)
+    endorsed = raw["cpu_evidence"]["endorsed"]
+    time32 = bytes(24) + issued_at.to_bytes(8, "big")
+    digest = hashlib.sha256(
+        doc.REPORT_DATA_V2_ALGORITHM.encode()
+        + time32
+        + bytes.fromhex(endorsed["crypto_material_hash"])
+        + bytes.fromhex(endorsed["device_evidence_hash"])
+    ).digest()
+    raw["challenge"] = {
+        "issued_at": time32[24:].hex(),
+        "report_data": (digest + bytes(32)).hex(),
+        "report_data_algorithm": doc.REPORT_DATA_V2_ALGORITHM,
+    }
+    return raw, encode(raw)
+
+
 def mutate_section(doc_bytes: bytes, field: str, mutate: Callable[[bytes], bytes]) -> bytes:
     """Decode an endorsed section, apply ``mutate`` to its bytes and re-encode it.
 
