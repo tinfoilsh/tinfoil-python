@@ -59,7 +59,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: tinfoilsh/tinfoil-conformance
-          ref: 3be1497214ccfaca874c70ece906f63dadc35ef6
+          ref: 4c59922e0762591760db9ac78d9eacdf17f164df
           path: tinfoil-conformance
           persist-credentials: false
 
