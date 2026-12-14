@@ -12,8 +12,9 @@ import socket
 import sys
 import threading
 import time
+import types
 import warnings
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import NamedTuple
@@ -1284,6 +1285,32 @@ def unread(reply: httpx.Response) -> httpx.Response:
     return httpx.Response(reply.status_code, headers=reply.headers, stream=httpx.ByteStream(reply.content))
 
 
+def kept_text(root: object) -> Iterator[str | bytes]:
+    """Every string and bytes value that ``root`` holds, as deep as its state goes: the values of its attributes,
+    the items of the mappings and collections among them, and their attributes in turn. Classes, modules and
+    functions are not state and are not looked into."""
+    seen: set[int] = set()
+    pending = [root]
+    while pending:
+        item = pending.pop()
+        if id(item) in seen or isinstance(item, type | types.ModuleType | types.FunctionType | types.MethodType):
+            continue
+        seen.add(id(item))
+        if isinstance(item, str | bytes):
+            yield item
+        elif isinstance(item, Mapping):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list | tuple | set | frozenset):
+            pending.extend(item)
+        else:
+            pending.extend(getattr(item, "__dict__", {}).values())
+            for cls in type(item).__mro__:
+                slots = getattr(cls, "__slots__", ())
+                names = (slots,) if isinstance(slots, str) else slots
+                pending.extend(getattr(item, name) for name in names if hasattr(item, name))
+
+
 class Pick(NamedTuple):
     """One request for a replica that a ``SelectingGateway`` received."""
 
@@ -1716,8 +1743,12 @@ class TestGatewaySelects:
         assert set(routes._known) == {
             _Caller(MODEL, hashlib.sha256(header).digest()) for header in (b"Bearer one", b"Bearer two", b"")
         }, "callers are kept by the digest of their header"
-        kept = repr((routes._known, vars(gateway.transport._shared), vars(gateway.transport)))
-        assert "Bearer" not in kept, "and the header itself is not kept after the request that carried it"
+        kept = list(kept_text(gateway.transport))
+        assert hashlib.sha256(b"Bearer one").digest() in kept, "the client's whole state is looked through"
+        for text in kept:
+            assert b"Bearer" not in (text if isinstance(text, bytes) else text.encode()), (
+                "and the header itself is not kept after the request that carried it"
+            )
 
     def test_one_label_named_with_two_entries_is_tried_under_each(self, monkeypatch: pytest.MonkeyPatch) -> None:
         first, second = "tinfoil-inference/first", "tinfoil-inference/second"
