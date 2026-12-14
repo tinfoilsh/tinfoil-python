@@ -985,10 +985,9 @@ class _Shared(Generic[_T]):
     catalog when it is sent again.
 
     At most ``MAX_REPLICAS`` replica transports are retained, with or
-    without a catalog: the transport that was used least recently is given
-    up for a new one, for every caller, as an evicted one is. When the
-    gateway selects, a replica that holds no valid verification after an
-    attempt failed is not retained either.
+    without a catalog, those of replicas that failed verification included:
+    the transport that was used least recently is given up for a new one,
+    for every caller, as an evicted one is.
     """
 
     def __init__(
@@ -1046,21 +1045,6 @@ class _Shared(Generic[_T]):
                     self.routes.forget_everywhere(unused)
             self.enclaves[replica] = transport
             return transport, given_up
-
-    def drop_unverified(self, replica: _Replica, transport: _T) -> bool:
-        """When the gateway selects, stops retaining ``transport``, on which an attempt to verify ``replica``
-        failed, unless it still holds a valid verification, so that replicas that fail take no place among the
-        retained ones. Returns whether it did, for the caller to retire the transport. A transport that has
-        replaced it since is left alone."""
-        with self.lock:
-            if (
-                self.routes is None
-                or self.enclaves.get(replica) is not transport
-                or transport.keyed.current_verification() is not None
-            ):
-                return False
-            del self.enclaves[replica]
-            return True
 
     def enclave_for(self, replica: _Replica, *, asynchronous: bool) -> Enclave:
         """The enclave of ``replica``, whose attestation the gateway relays under its own URL, with the replica's
@@ -1285,7 +1269,6 @@ class GatewayTransport(httpx.BaseTransport):
                         raise
                     failure = err
                     routes.forget(caller, replica)
-                    self._drop_unverified(replica, selected)
             assert failure is not None
             raise failure
         hosts, replica = self._shared.resolve(model, self.catalog())
@@ -1376,12 +1359,6 @@ class GatewayTransport(httpx.BaseTransport):
         self._check_open()
         return self._build(replica) if self._build is not None else self._new_transport(replica)
 
-    def _drop_unverified(self, replica: _Replica, transport: ReplicaTransport) -> None:
-        """Gives up ``transport`` after an attempt to verify ``replica`` on it failed, as
-        ``_Shared.drop_unverified`` decides."""
-        if self._shared.drop_unverified(replica, transport):
-            transport.chain.retire()
-
     def _new_transport(self, replica: _Replica) -> ReplicaTransport:
         enclave = self._shared.enclave_for(replica, asynchronous=False)
         keyed = AttestedTransport(enclave, EHBPMode(), timeout=self._shared.timeout)
@@ -1393,11 +1370,7 @@ class GatewayTransport(httpx.BaseTransport):
         """``replica``'s transport once its replica verifies, so a caller can fall over to another replica before
         sealing anything to it."""
         transport = self._transport(replica)
-        try:
-            return transport, transport.keyed.ensure_verified(timeout=timeout)
-        except TinfoilError:
-            self._drop_unverified(replica, transport)
-            raise
+        return transport, transport.keyed.ensure_verified(timeout=timeout)
 
     def _candidate(
         self, caller: _Caller, authorization: str, prefix: str, timeout: TimeoutTypes | UseClientDefault
@@ -1452,7 +1425,6 @@ class GatewayTransport(httpx.BaseTransport):
             except TinfoilError as err:
                 failure = err
                 exclude.append(label)
-                self._drop_unverified(replica, transport)
                 continue
             routes.learn(caller, replica)
             return replica, transport
@@ -1535,7 +1507,6 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
                         raise
                     failure = err
                     routes.forget(caller, replica)
-                    await self._drop_unverified(replica, selected)
             assert failure is not None
             raise failure
         hosts, replica = self._shared.resolve(model, await self.catalog())
@@ -1618,10 +1589,6 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
         self._check_open()
         return self._build(replica) if self._build is not None else self._new_transport(replica)
 
-    async def _drop_unverified(self, replica: _Replica, transport: AsyncReplicaTransport) -> None:
-        if self._shared.drop_unverified(replica, transport):
-            await transport.chain.retire()
-
     def _new_transport(self, replica: _Replica) -> AsyncReplicaTransport:
         enclave = self._shared.enclave_for(replica, asynchronous=True)
         keyed = AsyncAttestedTransport(enclave, AsyncEHBPMode(), timeout=self._shared.timeout)
@@ -1629,11 +1596,7 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
 
     async def _verified(self, replica: _Replica) -> tuple[AsyncReplicaTransport, VerificationReport]:
         transport = await self._transport(replica)
-        try:
-            return transport, await transport.keyed.ensure_verified()
-        except TinfoilError:
-            await self._drop_unverified(replica, transport)
-            raise
+        return transport, await transport.keyed.ensure_verified()
 
     async def _candidate(
         self, caller: _Caller, authorization: str, prefix: str
@@ -1677,7 +1640,6 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
             except TinfoilError as err:
                 failure = err
                 exclude.append(label)
-                await self._drop_unverified(replica, transport)
                 continue
             routes.learn(caller, replica)
             return replica, transport

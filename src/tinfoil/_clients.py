@@ -599,8 +599,7 @@ class GatewayHTTPClient:
     catalog lists its host; when a changed catalog no longer does, the
     transport takes no new requests and closes once its responses in flight
     are done. The client keeps at most 256 replicas, and gives up the one
-    that it used least recently for another in the same way. When the
-    gateway selects, a replica that fails verification is not kept.
+    that it used least recently for another in the same way.
 
     Experimental: the gateway route is new, and this API may change or be
     removed in a later release.
@@ -678,10 +677,9 @@ class GatewayHTTPClient:
         return self._transport.reverify(model, timeout=timeout)
 
     def replicas(self) -> list[ReplicaVerification]:
-        """One entry for each replica that the client has tried to verify and still keeps, sorted by host,
-        without I/O. With a ``catalog`` those are the replicas that the catalog still lists, failed replicas
-        included; when the gateway selects, a replica that failed verification and holds no valid one is not
-        among them. An entry's ``current`` follows the rule of
+        """One entry for each replica that the client has tried to verify and still keeps, failed replicas
+        included, sorted by host, without I/O. The client keeps at most 256 replicas, and with a ``catalog``
+        only those that the catalog still lists. An entry's ``current`` follows the rule of
         ``EnclaveHTTPClient.current_verification`` for that replica: the report of the replica's verification
         while it is fresh and has not been discarded, and otherwise None. Its ``last_attempt`` holds the
         replica's most recent attempt, as ``last_verification_attempt`` describes: a failed attempt replaces an

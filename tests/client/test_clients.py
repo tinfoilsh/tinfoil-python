@@ -1002,9 +1002,10 @@ class TestGatewaySelects:
         assert second.url.params["exclude"] == "bad"
         assert first.url.params["nonce"] != second.url.params["nonce"], "each request for a replica has a fresh nonce"
         assert sealed.headers[SEAL_HEADER] == "good", "nothing is sealed to the replica that failed"
-        [kept] = client.replicas()
-        assert kept.host == "good", "a replica that fails verification is not kept"
-        assert kept.reference == "tinfoil-inference/m", "an unpinned model's replica is verified against it"
+        by_host = {v.host: v for v in client.replicas()}
+        assert by_host["bad"].current is None
+        assert isinstance(by_host["bad"].last_attempt[1], AttestationError)
+        assert by_host["good"].reference == "tinfoil-inference/m", "an unpinned model's replica is verified against it"
         client.close()
 
         network.requests = []

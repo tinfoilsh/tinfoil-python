@@ -1470,8 +1470,16 @@ class TestGatewaySelects:
         assert [pick.exclude for pick in gateway.picks] == [(), ("bad",), ("bad", "worse")]
         assert len({asked.url.params["nonce"] for asked in gateway.asked}) == 3, "each ask has a fresh nonce"
         assert gateway.sent == ["good"], "nothing is sent to a replica that failed verification"
-        assert [v.host for v in gateway.transport.replicas()] == ["good"], "and such a replica is not kept"
-        assert gateway.closed == ["bad", "worse"]
+        tried = {v.host: v for v in gateway.transport.replicas()}
+        assert sorted(tried) == ["bad", "good", "worse"], "every replica tried is reported, failed ones included"
+        for label in ("bad", "worse"):
+            assert tried[label].current is None
+            assert isinstance(tried[label].last_attempt[1], AttestationError)
+        routes = gateway.transport._shared.routes
+        assert routes is not None
+        assert [replica.host for replica in routes.of(_Caller.of(MODEL, "Bearer one"))] == ["good"], (
+            "a replica that failed verification is never one of the caller's"
+        )
 
         never = SelectingGateway(monkeypatch, "bad")
         never.broken = {"bad"}
@@ -1479,7 +1487,8 @@ class TestGatewaySelects:
             never.transport.handle_request(never.files())
         assert len(never.picks) == MAX_PICK_ATTEMPTS, "the gateway is asked a bounded number of times"
         assert never.sent == []
-        assert len(never.transport._shared.enclaves) == 0, "replicas that fail leave nothing behind"
+        [reported] = never.transport.replicas()
+        assert (reported.host, reported.current) == ("bad", None)
 
     def test_a_known_replica_that_no_longer_verifies_is_replaced(self, monkeypatch: pytest.MonkeyPatch) -> None:
         gateway = SelectingGateway(monkeypatch, "first", "second")
@@ -1496,8 +1505,9 @@ class TestGatewaySelects:
         assert len(gateway.picks) == 2
         assert gateway.request("Bearer one", "prefix") == "second"
         assert len(gateway.picks) == 2, "the replica given up is not asked about again"
-        assert [v.host for v in gateway.transport.replicas()] == ["second"], "and it is not kept"
-        assert gateway.closed == ["first"]
+        tried = {v.host: v.current for v in gateway.transport.replicas()}
+        assert sorted(tried) == ["first", "second"], "it is still reported, with its failed attempt"
+        assert tried["first"] is None
 
     def test_reverify_moves_on_from_a_replica_that_loses_its_verification(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1663,13 +1673,19 @@ class TestGatewaySelects:
 
         failing = SelectingGateway(monkeypatch, *labels)
         failing.broken = set(labels)
-        for _ in range(len(labels) // MAX_PICK_ATTEMPTS):
+        asked = len(labels) // MAX_PICK_ATTEMPTS * MAX_PICK_ATTEMPTS
+        for _ in range(asked // MAX_PICK_ATTEMPTS):
             with pytest.raises(AttestationError, match="replica does not verify"):
                 failing.transport.handle_request(failing.files("Bearer one"))
-            assert len(failing.transport._shared.enclaves) == 0, "replicas that fail verification are not kept"
-        assert len(failing.closed) == len(failing.picks)
+            assert len(failing.transport._shared.enclaves) <= bound
+        reported = failing.transport.replicas()
+        assert [v.host for v in reported] == labels[asked - bound : asked], (
+            "replicas that failed verification are kept within the same bound"
+        )
+        assert all(v.current is None and isinstance(v.last_attempt[1], AttestationError) for v in reported)
+        assert failing.closed == labels[: asked - bound], "and given up when they were used least recently"
 
-    def test_a_redirect_to_a_replica_that_fails_verification_keeps_nothing(
+    def test_a_redirect_to_a_replica_that_fails_verification_is_not_added_to_the_caller(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         gateway = SelectingGateway(monkeypatch, "first")
@@ -1678,8 +1694,13 @@ class TestGatewaySelects:
         with pytest.raises(AttestationError, match="following gateway route to enclave bogus"):
             gateway.transport.handle_request(gateway.files("Bearer one"))
         assert gateway.sent == ["first"], "nothing is sent to the replica that failed verification"
-        assert [v.host for v in gateway.transport.replicas()] == ["first"]
-        assert gateway.closed == ["bogus"]
+        routes = gateway.transport._shared.routes
+        assert routes is not None
+        assert [replica.host for replica in routes.of(_Caller.of(MODEL, "Bearer one"))] == ["first"]
+        assert {v.host: v.current is not None for v in gateway.transport.replicas()} == {
+            "bogus": False,
+            "first": True,
+        }, "the replica that failed is reported, and is not one of the caller's"
 
     def test_keeps_no_credential(self, monkeypatch: pytest.MonkeyPatch) -> None:
         gateway = SelectingGateway(monkeypatch, "first")
@@ -1710,7 +1731,10 @@ class TestGatewaySelects:
         assert gateway.transport.handle_request(unpinned).status_code == 204
         assert gateway.verified == [("label", first), ("label", second)], "each answer is tried under its own entry"
         assert gateway.picks[1].exclude == ("label",)
-        assert [(v.host, v.reference) for v in gateway.transport.replicas()] == [("label", second)]
+        assert [(v.host, v.reference, v.current is not None) for v in gateway.transport.replicas()] == [
+            ("label", first, False),
+            ("label", second, True),
+        ]
 
         # Two answers to concurrent first requests leave a caller with both replicas of the label.
         gateway = SelectingGateway(monkeypatch, "label")
@@ -2226,8 +2250,12 @@ async def test_async_gateway_keeps_a_bounded_number_of_replicas(monkeypatch: pyt
     routes = gateway.async_transport._shared.routes
     assert routes is not None
     assert await gateway.request_async("Bearer one") == "a"
-    assert gateway.closed == ["bad"], "a replica that fails verification is not kept"
+    assert {v.host: v.current is not None for v in gateway.async_transport.replicas()} == {"a": True, "bad": False}, (
+        "a replica that failed verification is reported, within the same bound"
+    )
+    assert gateway.closed == []
     assert await gateway.request_async("Bearer two") == "b"
+    assert gateway.closed == ["bad"], "and is given up when it is the one used least recently"
     assert await gateway.request_async("Bearer one") == "a"
     assert await gateway.request_async("Bearer three") == "c"
     assert gateway.closed == ["bad", "b"], "the replica used least recently is given up, and its connections closed"
