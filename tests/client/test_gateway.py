@@ -1787,17 +1787,32 @@ class TestFetchReplica:
         with pytest.raises(ConfigurationError, match="nonce must be 32 bytes"):
             fetch_replica("https://gateway.example/", "m", self.KEY, "", self.NONCE[:8], [])
 
-    def test_a_redirect_off_the_gateway_carries_no_credential(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize(
+        "location",
+        ["https://elsewhere.example/replica-attestation", "https://gateway.example/elsewhere", "/elsewhere"],
+        ids=["another origin", "the same origin", "a relative reference"],
+    )
+    @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+    @pytest.mark.asyncio
+    async def test_a_redirect_is_not_followed(
+        self, monkeypatch: pytest.MonkeyPatch, location: str, status: int
+    ) -> None:
+        """The request carries the credential, so no redirect of it is followed, wherever it leads."""
+
         def handler(request: httpx.Request) -> httpx.Response:
-            if request.url.host == "gateway.example":
-                return response(302, headers={"Location": "https://elsewhere.example/replica-attestation"})
+            if request.url.path == "/replica-attestation":
+                return response(status, headers={"Location": location})
             return response(200, b"document", {SEAL_HEADER: self.LABEL})
 
         recorder = Recorder(handler)
         monkeypatch.setattr(_fetch, "_TRANSPORT", recorder.transport)
-        fetch_replica("https://gateway.example/", "m", self.KEY, "prefix", self.NONCE, [])
-        assert [request.url.host for request in recorder.requests] == ["gateway.example", "elsewhere.example"]
-        assert "Authorization" not in recorder.requests[1].headers
+        monkeypatch.setattr(_fetch, "_ASYNC_TRANSPORT", recorder.async_transport)
+        with pytest.raises(NetworkError, match=str(status)):
+            fetch_replica("https://gateway.example/", "m", self.KEY, "prefix", self.NONCE, [])
+        with pytest.raises(NetworkError, match=str(status)):
+            await fetch_replica_async("https://gateway.example/", "m", self.KEY, "prefix", self.NONCE, [])
+        sent = [str(request.url.copy_with(query=None)) for request in recorder.requests]
+        assert sent == ["https://gateway.example/replica-attestation"] * 2, "nothing is sent to the redirect's target"
 
     @pytest.mark.asyncio
     async def test_async(self, monkeypatch: pytest.MonkeyPatch) -> None:

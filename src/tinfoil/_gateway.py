@@ -915,13 +915,19 @@ def fetch_replica(
     """Asks the gateway at ``gateway_url``, a checked URL, for a replica for a request for ``model`` under the
     header ``authorization`` with ``prefix``, leaving out the replicas labelled in ``exclude``, and returns the
     replica's label, the repository and project to verify it against, and its attestation document for ``nonce``.
-    All of it is untrusted. The fetch has the bounds of an attestation fetch. A model that the gateway does not
-    serve is a ConfigurationError, and any other failure a NetworkError, including a missing, repeated or invalid
-    label."""
+    All of it is untrusted. The fetch has the bounds of an attestation fetch, except that it follows no redirect,
+    since it carries the credential. A model that the gateway does not serve is a ConfigurationError, and any other
+    failure a NetworkError, including a redirect and a missing, repeated or invalid label."""
     url, headers = _replica_request(gateway_url, model, authorization, prefix, nonce, exclude)
     try:
         document, answer = get_bounded_with_headers(
-            url, timeout=timeout, deadline=None, overall=FETCH_TIMEOUT, max_bytes=MAX_DOCUMENT_BYTES, headers=headers
+            url,
+            timeout=timeout,
+            deadline=None,
+            overall=FETCH_TIMEOUT,
+            max_bytes=MAX_DOCUMENT_BYTES,
+            headers=headers,
+            follow_redirects=False,
         )
     except NetworkError as err:
         unserved = _unserved(err, model)
@@ -946,7 +952,13 @@ async def fetch_replica_async(
     url, headers = _replica_request(gateway_url, model, authorization, prefix, nonce, exclude)
     try:
         document, answer = await get_bounded_with_headers_async(
-            url, timeout=timeout, deadline=None, overall=FETCH_TIMEOUT, max_bytes=MAX_DOCUMENT_BYTES, headers=headers
+            url,
+            timeout=timeout,
+            deadline=None,
+            overall=FETCH_TIMEOUT,
+            max_bytes=MAX_DOCUMENT_BYTES,
+            headers=headers,
+            follow_redirects=False,
         )
     except NetworkError as err:
         unserved = _unserved(err, model)

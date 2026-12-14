@@ -1090,6 +1090,28 @@ class TestGatewaySelects:
                 client.http_client.post(CHAT, json={"model": "absent"})
         client.close()
 
+    @pytest.mark.parametrize(
+        "location", ["https://elsewhere.example/replica-attestation", "https://gateway.example/elsewhere"]
+    )
+    def test_a_redirect_of_the_request_for_a_replica_is_not_followed(self, network: Network, location: str) -> None:
+        """The request for a replica carries the credential, so a redirect in answer to it fails the request."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == REPLICA_ATTESTATION_PATH:
+                return response(307, headers={"Location": location})
+            return response(200, b"replica-1", {SEAL_HEADER: "replica-1", PROJECT_HEADER: "tinfoil-inference/m"})
+
+        network.serve("replica-1")
+        network.handler = handler
+        client = GatewayHTTPClient(model_pins=PINS, url="https://gateway.example/", user_cache_secret="s")
+        with pytest.raises(NetworkError, match="307"):
+            client.http_client.post(CHAT, json=KEYED, headers={"Authorization": "Bearer one"})
+        with pytest.raises(NetworkError, match="307"):
+            client.ensure_verified("m")
+        assert paths(network) == [REPLICA_ATTESTATION_PATH] * 2, "nothing is sent to the redirect's target"
+        assert network.pins == [], "and nothing is verified or sealed"
+        client.close()
+
     def test_keeps_a_bounded_number_of_replicas(self, network: Network, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(_gateway, "MAX_REPLICAS", 1)
         network.replicas = ["replica-1"]

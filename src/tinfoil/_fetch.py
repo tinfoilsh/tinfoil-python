@@ -201,8 +201,11 @@ def get_bounded_with_headers(
     max_bytes: int,
     headers: Mapping[str, str] | None = None,
     ok: tuple[int, int] = (200, 299),
+    follow_redirects: bool = True,
 ) -> tuple[bytes, httpx.Headers]:
-    """``get_bounded``, which also returns the headers of the response that the body came from."""
+    """``get_bounded``, which also returns the headers of the response that the body came from. Without
+    ``follow_redirects`` no redirect is followed: a redirect is a status outside ``ok``, and nothing is sent to its
+    target."""
     bound = _Deadline(overall, deadline)
     try:
         with httpx.Client(
@@ -215,7 +218,7 @@ def get_bounded_with_headers(
                 bound.apply(request, timeout)
                 response = client.send(request, stream=True)
                 try:
-                    if response.has_redirect_location:
+                    if follow_redirects and response.has_redirect_location:
                         redirects += 1
                         request = _redirect(response, redirects)
                         continue
@@ -239,6 +242,7 @@ async def get_bounded_with_headers_async(
     max_bytes: int,
     headers: Mapping[str, str] | None = None,
     ok: tuple[int, int] = (200, 299),
+    follow_redirects: bool = True,
 ) -> tuple[bytes, httpx.Headers]:
     """``get_bounded_with_headers`` on the event loop."""
     bound = _Deadline(overall, deadline)
@@ -253,7 +257,7 @@ async def get_bounded_with_headers_async(
                 bound.apply(request, timeout)
                 response = await client.send(request, stream=True)
                 try:
-                    if response.has_redirect_location:
+                    if follow_redirects and response.has_redirect_location:
                         redirects += 1
                         request = _redirect(response, redirects)
                         continue
