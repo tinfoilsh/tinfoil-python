@@ -1573,6 +1573,23 @@ class TestGatewaySelects:
         with pytest.raises(ConfigurationError, match=CLIENT_CLOSED):
             gateway.transport.handle_request(httpx.Request("GET", targets[0]))
 
+    def test_keeps_no_credential(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        gateway = SelectingGateway(monkeypatch, "first")
+        gateway.reply = lambda label: seal_mismatch("second") if label == "first" else None
+        for authorization in ("Bearer one", "Bearer two"):
+            assert gateway.request(authorization, "prefix") == "second"
+        gateway.transport.ensure_verified(MODEL)
+        assert [pick.authorization for pick in gateway.picks] == ["Bearer one", "Bearer two", ""], (
+            "the header is sent on its own request for a replica"
+        )
+        routes = gateway.transport._shared.routes
+        assert routes is not None
+        assert set(routes._known) == {
+            _Caller(MODEL, hashlib.sha256(header).digest()) for header in (b"Bearer one", b"Bearer two", b"")
+        }, "callers are kept by the digest of their header"
+        kept = repr((routes._known, vars(gateway.transport._shared), vars(gateway.transport)))
+        assert "Bearer" not in kept, "and the header itself is not kept after the request that carried it"
+
     def test_a_catalog_keeps_the_gateway_from_being_asked(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(_fetch, "_TRANSPORT", httpx.MockTransport(lambda _: pytest.fail("the gateway was asked")))
         sent: list[tuple[str, str]] = []
@@ -1619,7 +1636,7 @@ class TestGatewaySelects:
 
 class TestFetchReplica:
     NONCE = b"n" * NONCE_SIZE
-    CALLER = _Caller("m", "Bearer key")
+    KEY = "Bearer key"
     LABEL = "0123456789abcdef0123456789abcdef"
 
     def test_asks_the_gateway_and_reads_its_answer(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1627,7 +1644,7 @@ class TestFetchReplica:
         recorder = Recorder(lambda _: response(200, b"document", answer))
         monkeypatch.setattr(_fetch, "_TRANSPORT", recorder.transport)
         label, entry, document = fetch_replica(
-            "https://gateway.example/mount/", self.CALLER, "prefix", self.NONCE, ["a", "b.example:8443"]
+            "https://gateway.example/mount/", "m", self.KEY, "prefix", self.NONCE, ["a", "b.example:8443"]
         )
         asked = recorder.requests[-1]
         root = "https://gateway.example/mount/replica-attestation?nonce=" + self.NONCE.hex()
@@ -1644,7 +1661,7 @@ class TestFetchReplica:
         assert document == b"document"
 
         recorder.handler = lambda _: response(200, b"document", {**answer, REPO_HEADER: "tinfoilsh/m"})
-        _, entry, _ = fetch_replica("https://gateway.example", _Caller("m"), "", self.NONCE, [])
+        _, entry, _ = fetch_replica("https://gateway.example", "m", "", "", self.NONCE, [])
         asked = recorder.requests[-1]
         assert str(asked.url) == "https://gateway.example/replica-attestation?nonce=" + self.NONCE.hex()
         assert "Authorization" not in asked.headers, "no credential is invented for a caller without one"
@@ -1667,17 +1684,17 @@ class TestFetchReplica:
     ) -> None:
         monkeypatch.setattr(_fetch, "_TRANSPORT", httpx.MockTransport(lambda _: answer))
         with pytest.raises(NetworkError, match=message):
-            fetch_replica("https://gateway.example/", self.CALLER, "", self.NONCE, [])
+            fetch_replica("https://gateway.example/", "m", self.KEY, "", self.NONCE, [])
 
     def test_a_model_that_the_gateway_does_not_serve_is_the_callers_to_fix(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(_fetch, "_TRANSPORT", httpx.MockTransport(lambda _: response(404)))
         with pytest.raises(ConfigurationError, match='model "m" is not served by the gateway') as err:
-            fetch_replica("https://gateway.example/", self.CALLER, "", self.NONCE, [])
+            fetch_replica("https://gateway.example/", "m", self.KEY, "", self.NONCE, [])
         assert isinstance(err.value.__cause__, NetworkError)
         with pytest.raises(ConfigurationError, match="nonce must be 32 bytes"):
-            fetch_replica("https://gateway.example/", self.CALLER, "", self.NONCE[:8], [])
+            fetch_replica("https://gateway.example/", "m", self.KEY, "", self.NONCE[:8], [])
 
     def test_a_redirect_off_the_gateway_carries_no_credential(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -1687,7 +1704,7 @@ class TestFetchReplica:
 
         recorder = Recorder(handler)
         monkeypatch.setattr(_fetch, "_TRANSPORT", recorder.transport)
-        fetch_replica("https://gateway.example/", self.CALLER, "prefix", self.NONCE, [])
+        fetch_replica("https://gateway.example/", "m", self.KEY, "prefix", self.NONCE, [])
         assert [request.url.host for request in recorder.requests] == ["gateway.example", "elsewhere.example"]
         assert "Authorization" not in recorder.requests[1].headers
 
@@ -1697,7 +1714,7 @@ class TestFetchReplica:
         recorder = Recorder(lambda _: response(200, b"document", answer))
         monkeypatch.setattr(_fetch, "_ASYNC_TRANSPORT", recorder.async_transport)
         label, entry, document = await fetch_replica_async(
-            "https://gateway.example/mount", self.CALLER, "prefix", self.NONCE, ["a"]
+            "https://gateway.example/mount", "m", self.KEY, "prefix", self.NONCE, ["a"]
         )
         asked = recorder.requests[-1]
         root = "https://gateway.example/mount/replica-attestation?nonce=" + self.NONCE.hex()
@@ -1714,15 +1731,15 @@ class TestFetchReplica:
         )
         recorder.handler = lambda _: response(404)
         with pytest.raises(ConfigurationError, match='model "m" is not served by the gateway'):
-            await fetch_replica_async("https://gateway.example/", self.CALLER, "", self.NONCE, [])
+            await fetch_replica_async("https://gateway.example/", "m", self.KEY, "", self.NONCE, [])
         recorder.handler = lambda _: response(200, b"document")
         with pytest.raises(NetworkError, match="named 0 replicas"):
-            await fetch_replica_async("https://gateway.example/", self.CALLER, "", self.NONCE, [])
+            await fetch_replica_async("https://gateway.example/", "m", self.KEY, "", self.NONCE, [])
 
 
 def test_routes_keep_a_bounded_number_of_callers_and_replicas() -> None:
     routes = _Routes()
-    caller = _Caller("m")
+    caller = _Caller.of("m")
     for i in range(MAX_CALLER_REPLICAS + 1):
         routes.learn(caller, _Replica("r" * (i + 1), "ref", "m"))
     routes.learn(caller, _Replica("rr", "ref", "m"))
@@ -1731,17 +1748,16 @@ def test_routes_keep_a_bounded_number_of_callers_and_replicas() -> None:
     assert _Replica("r", "ref", "m") not in known, "a full list gives up its oldest replica"
     routes.forget(caller, _Replica("rr", "ref", "m"))
     assert _Replica("rr", "ref", "m") not in routes.of(caller)
-    only = _Caller("one")
+    only = _Caller.of("one")
     routes.learn(only, _Replica("r", "ref", "one"))
     routes.forget(only, _Replica("r", "ref", "one"))
     assert only not in routes._known, "a caller without a replica left takes no place in the table"
 
     for i in range(MAX_CALLERS):
-        routes.learn(_Caller("m", "k" * (i + 1)), _Replica("r", "ref", "m"))
+        routes.learn(_Caller.of("m", "k" * (i + 1)), _Replica("r", "ref", "m"))
     assert len(routes._known) == MAX_CALLERS, "a new caller takes the place of one other, not of all"
     assert routes.of(caller) == (), "the caller that has been known the longest is the one given up"
-    assert routes.of(_Caller("m", "k")) != ()
-    assert "Bearer" not in repr(_Caller("m", "Bearer key")), "a caller's credential is not printed with it"
+    assert routes.of(_Caller.of("m", "k")) != ()
 
 
 EARLY_BODY_BYTES = 4 << 20

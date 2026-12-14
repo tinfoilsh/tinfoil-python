@@ -788,11 +788,17 @@ class AsyncReplicaTransport:
 @dataclass(frozen=True, slots=True)
 class _Caller:
     """Who the gateway selects replicas for: the requests for one model under one ``Authorization`` header, since
-    a gateway may serve two credentials from different replicas. The header holds a credential, so it is left out
-    of the caller's representation."""
+    a gateway may serve two credentials from different replicas. The header holds a credential, so a caller holds
+    its digest, and the header itself is not kept after the request that carried it."""
 
     model: str
-    authorization: str = field(default="", repr=False)
+    credential: bytes
+    """The SHA-256 digest of the ``Authorization`` header, or of the empty string without one."""
+
+    @classmethod
+    def of(cls, model: str, authorization: str = "") -> _Caller:
+        """The caller of a request for ``model`` under the header ``authorization``."""
+        return cls(model, hashlib.sha256(authorization.encode()).digest())
 
 
 class _Routes:
@@ -845,18 +851,19 @@ def replica_attestation_url(gateway_url: str, nonce: bytes, exclude: Sequence[st
 
 
 def _replica_request(
-    gateway_url: str, caller: _Caller, prefix: str, nonce: bytes, exclude: Sequence[str]
+    gateway_url: str, model: str, authorization: str, prefix: str, nonce: bytes, exclude: Sequence[str]
 ) -> tuple[str, dict[str, str]]:
-    """The URL and the headers that ask the gateway for a replica for ``caller``'s request with ``prefix``: what the
-    gateway routes a request by, and the SDK identity headers. Unlike a relayed attestation fetch it carries the
-    credential, because the gateway selects among the replicas that serve the credential's owner."""
+    """The URL and the headers that ask the gateway for a replica for a request for ``model`` under the header
+    ``authorization`` with ``prefix``: what the gateway routes a request by, and the SDK identity headers. Unlike a
+    relayed attestation fetch it carries the credential, because the gateway selects among the replicas that serve
+    the credential's owner."""
     try:
         url = replica_attestation_url(gateway_url, nonce, exclude)
     except ValueError as err:
         raise configuration_error(err) from err
-    headers = {**attestation_headers(), MODEL_HEADER: caller.model}
-    if caller.authorization:
-        headers["Authorization"] = caller.authorization
+    headers = {**attestation_headers(), MODEL_HEADER: model}
+    if authorization:
+        headers["Authorization"] = authorization
     if prefix:
         headers[CACHE_PREFIX_HEADER] = prefix
     return url, headers
@@ -885,25 +892,27 @@ def _unserved(err: NetworkError, model: str) -> ConfigurationError | None:
 
 def fetch_replica(
     gateway_url: str,
-    caller: _Caller,
+    model: str,
+    authorization: str,
     prefix: str,
     nonce: bytes,
     exclude: Sequence[str],
     *,
     timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT,
 ) -> tuple[str, CatalogEntry, bytes]:
-    """Asks the gateway at ``gateway_url``, a checked URL, for a replica for ``caller``'s request with ``prefix``,
-    leaving out the replicas labelled in ``exclude``, and returns the replica's label, the repository and project
-    to verify it against, and its attestation document for ``nonce``. All of it is untrusted. The fetch has the
-    bounds of an attestation fetch. A model that the gateway does not serve is a ConfigurationError, and any other
-    failure a NetworkError, including a missing, repeated or invalid label."""
-    url, headers = _replica_request(gateway_url, caller, prefix, nonce, exclude)
+    """Asks the gateway at ``gateway_url``, a checked URL, for a replica for a request for ``model`` under the
+    header ``authorization`` with ``prefix``, leaving out the replicas labelled in ``exclude``, and returns the
+    replica's label, the repository and project to verify it against, and its attestation document for ``nonce``.
+    All of it is untrusted. The fetch has the bounds of an attestation fetch. A model that the gateway does not
+    serve is a ConfigurationError, and any other failure a NetworkError, including a missing, repeated or invalid
+    label."""
+    url, headers = _replica_request(gateway_url, model, authorization, prefix, nonce, exclude)
     try:
         document, answer = get_bounded_with_headers(
             url, timeout=timeout, deadline=None, overall=FETCH_TIMEOUT, max_bytes=MAX_DOCUMENT_BYTES, headers=headers
         )
     except NetworkError as err:
-        unserved = _unserved(err, caller.model)
+        unserved = _unserved(err, model)
         if unserved is None:
             raise
         raise unserved from err
@@ -913,7 +922,8 @@ def fetch_replica(
 
 async def fetch_replica_async(
     gateway_url: str,
-    caller: _Caller,
+    model: str,
+    authorization: str,
     prefix: str,
     nonce: bytes,
     exclude: Sequence[str],
@@ -921,13 +931,13 @@ async def fetch_replica_async(
     timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT,
 ) -> tuple[str, CatalogEntry, bytes]:
     """``fetch_replica`` on the event loop."""
-    url, headers = _replica_request(gateway_url, caller, prefix, nonce, exclude)
+    url, headers = _replica_request(gateway_url, model, authorization, prefix, nonce, exclude)
     try:
         document, answer = await get_bounded_with_headers_async(
             url, timeout=timeout, deadline=None, overall=FETCH_TIMEOUT, max_bytes=MAX_DOCUMENT_BYTES, headers=headers
         )
     except NetworkError as err:
-        unserved = _unserved(err, caller.model)
+        unserved = _unserved(err, model)
         if unserved is None:
             raise
         raise unserved from err
@@ -1188,9 +1198,9 @@ class GatewayTransport(httpx.BaseTransport):
         routes = self._shared.routes
         if routes is not None:
             # No request, so no caller: a replica that the gateway gives a caller without a credential.
-            caller = _Caller(model)
+            caller = _Caller.of(model)
             for _ in range(MAX_PICK_ATTEMPTS):
-                replica, selected = self._candidate(caller, "", timeout)
+                replica, selected = self._candidate(caller, "", "", timeout)
                 if not force:
                     return selected.keyed.ensure_verified(timeout=timeout)
                 try:
@@ -1231,10 +1241,11 @@ class GatewayTransport(httpx.BaseTransport):
         content = _buffered(request)
         prepared = prepare(request.method, request.url.path, request.headers, content, self._shared.secret)
         request = _prepared_request(request, prepared)
-        caller = _Caller(request.headers.get(MODEL_HEADER, ""), request.headers.get("Authorization", ""))
+        authorization = request.headers.get("Authorization", "")
+        caller = _Caller.of(request.headers.get(MODEL_HEADER, ""), authorization)
         can_replay = replayable(request)
         prefix = request.headers.get(CACHE_PREFIX_HEADER, "")
-        replica, transport = self._candidate(caller, prefix, USE_CLIENT_DEFAULT)
+        replica, transport = self._candidate(caller, authorization, prefix, USE_CLIENT_DEFAULT)
         redirects = 0
         while True:
             response = transport.handle_request(_sealed(request, replica.host))
@@ -1304,12 +1315,13 @@ class GatewayTransport(httpx.BaseTransport):
         return transport, transport.keyed.ensure_verified(timeout=timeout)
 
     def _candidate(
-        self, caller: _Caller, prefix: str, timeout: TimeoutTypes | UseClientDefault
+        self, caller: _Caller, authorization: str, prefix: str, timeout: TimeoutTypes | UseClientDefault
     ) -> tuple[_Replica, ReplicaTransport]:
         """A verified replica for ``caller``'s request with ``prefix``, and the replica's transport. From a
         catalog it is the first of the model's hosts, in the prefix's order, that verifies. When the gateway
         selects, it is the first that verifies of the replicas that the gateway has named for ``caller``, in the
-        same order, and with none of those the replica that the gateway selects. A replica of the caller's that
+        same order, and with none of those the replica that the gateway selects, which it is asked for with
+        ``authorization``, the request's header. A replica of the caller's that
         no longer verifies is forgotten for that caller."""
         routes = self._shared.routes
         if routes is None:
@@ -1328,10 +1340,10 @@ class GatewayTransport(httpx.BaseTransport):
                 return replica, self._verified(replica, timeout)[0]
             except TinfoilError:
                 routes.forget(caller, replica)
-        return self._picked(caller, prefix, timeout)
+        return self._picked(caller, authorization, prefix, timeout)
 
     def _picked(
-        self, caller: _Caller, prefix: str, timeout: TimeoutTypes | UseClientDefault
+        self, caller: _Caller, authorization: str, prefix: str, timeout: TimeoutTypes | UseClientDefault
     ) -> tuple[_Replica, ReplicaTransport]:
         """Asks the gateway for a replica for ``caller``'s request with ``prefix`` and returns it once its
         attestation document, which comes with the answer, verifies under the policy resolved for the model. A
@@ -1345,7 +1357,7 @@ class GatewayTransport(httpx.BaseTransport):
             self._check_open()
             nonce = random_nonce()
             label, entry, document = fetch_replica(
-                self._shared.base_url, caller, prefix, nonce, exclude, timeout=fetch_timeout
+                self._shared.base_url, caller.model, authorization, prefix, nonce, exclude, timeout=fetch_timeout
             )
             replica = self._shared.named(caller.model, label, entry)
             transport = self._transport(replica)
@@ -1425,9 +1437,9 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
         failure: TinfoilError | None = None
         routes = self._shared.routes
         if routes is not None:
-            caller = _Caller(model)
+            caller = _Caller.of(model)
             for _ in range(MAX_PICK_ATTEMPTS):
-                replica, selected = await self._candidate(caller, "")
+                replica, selected = await self._candidate(caller, "", "")
                 if not force:
                     return await selected.keyed.ensure_verified()
                 try:
@@ -1462,10 +1474,11 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
         content = await _buffered_async(request)
         prepared = prepare(request.method, request.url.path, request.headers, content, self._shared.secret)
         request = _prepared_request(request, prepared)
-        caller = _Caller(request.headers.get(MODEL_HEADER, ""), request.headers.get("Authorization", ""))
+        authorization = request.headers.get("Authorization", "")
+        caller = _Caller.of(request.headers.get(MODEL_HEADER, ""), authorization)
         can_replay = replayable(request)
         prefix = request.headers.get(CACHE_PREFIX_HEADER, "")
-        replica, transport = await self._candidate(caller, prefix)
+        replica, transport = await self._candidate(caller, authorization, prefix)
         redirects = 0
         while True:
             response = await transport.handle_async_request(_sealed(request, replica.host))
@@ -1527,7 +1540,9 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
         transport = self._transport(replica)
         return transport, await transport.keyed.ensure_verified()
 
-    async def _candidate(self, caller: _Caller, prefix: str) -> tuple[_Replica, AsyncReplicaTransport]:
+    async def _candidate(
+        self, caller: _Caller, authorization: str, prefix: str
+    ) -> tuple[_Replica, AsyncReplicaTransport]:
         """``GatewayTransport._candidate`` on the event loop."""
         routes = self._shared.routes
         if routes is None:
@@ -1546,9 +1561,9 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
                 return replica, (await self._verified(replica))[0]
             except TinfoilError:
                 routes.forget(caller, replica)
-        return await self._picked(caller, prefix)
+        return await self._picked(caller, authorization, prefix)
 
-    async def _picked(self, caller: _Caller, prefix: str) -> tuple[_Replica, AsyncReplicaTransport]:
+    async def _picked(self, caller: _Caller, authorization: str, prefix: str) -> tuple[_Replica, AsyncReplicaTransport]:
         """``GatewayTransport._picked`` on the event loop."""
         routes = self._shared.routes
         assert routes is not None
@@ -1558,7 +1573,7 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
             self._check_open()
             nonce = random_nonce()
             label, entry, document = await fetch_replica_async(
-                self._shared.base_url, caller, prefix, nonce, exclude, timeout=self._shared.timeout
+                self._shared.base_url, caller.model, authorization, prefix, nonce, exclude, timeout=self._shared.timeout
             )
             replica = self._shared.named(caller.model, label, entry)
             transport = self._transport(replica)
