@@ -1002,10 +1002,9 @@ class TestGatewaySelects:
         assert second.url.params["exclude"] == "bad"
         assert first.url.params["nonce"] != second.url.params["nonce"], "each request for a replica has a fresh nonce"
         assert sealed.headers[SEAL_HEADER] == "good", "nothing is sealed to the replica that failed"
-        by_host = {v.host: v for v in client.replicas()}
-        assert by_host["bad"].current is None
-        assert isinstance(by_host["bad"].last_attempt[1], AttestationError)
-        assert by_host["good"].reference == "tinfoil-inference/m", "an unpinned model's replica is verified against it"
+        [kept] = client.replicas()
+        assert kept.host == "good", "a replica that fails verification is not kept"
+        assert kept.reference == "tinfoil-inference/m", "an unpinned model's replica is verified against it"
         client.close()
 
         network.requests = []
@@ -1089,6 +1088,33 @@ class TestGatewaySelects:
             network.handler = fixed_status(status)
             with pytest.raises(NetworkError, match=str(status)):
                 client.http_client.post(CHAT, json={"model": "absent"})
+        client.close()
+
+    def test_keeps_a_bounded_number_of_replicas(self, network: Network, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(_gateway, "MAX_REPLICAS", 1)
+        network.replicas = ["replica-1"]
+        network.serve("replica-1")
+        network.serve("replica-2")
+        moved = True
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if moved and request.headers.get(SEAL_HEADER) == "replica-1":
+                return response(412, headers={SEAL_HEADER: "replica-2"})
+            return network.ehbp.handle(request)
+
+        network.handler = handler
+        client = GatewayHTTPClient(model_pins=PINS, url="https://gateway.example/", user_cache_secret="s")
+        headers = {"Authorization": "Bearer one"}
+        assert client.http_client.post(CHAT, json=KEYED, headers=headers).content.startswith(b"echo:")
+        assert [v.host for v in client.replicas()] == ["replica-2"], "the replica used least recently is given up"
+        sealed = "/v1/chat/completions"
+        assert paths(network) == [REPLICA_ATTESTATION_PATH, sealed, ATTESTATION_PATH, sealed]
+
+        moved = False
+        client.http_client.post(CHAT, json={**KEYED, "prompt_cache_key": "another"}, headers=headers)
+        assert paths(network) == [sealed], "the replica given up is gone from its caller, which keeps the other"
+        assert network.requests == []
+        assert len(network.pins) == 2
         client.close()
 
     @pytest.mark.parametrize("location", ["http://gateway.example/v1/models", "https://elsewhere.example/v1/models"])
