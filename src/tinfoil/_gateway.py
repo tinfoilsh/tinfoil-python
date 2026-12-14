@@ -1180,9 +1180,17 @@ def _reroute_failure(err: TinfoilError, host: str) -> TinfoilError:
 
 
 def lists_models(request: httpx.Request) -> bool:
-    """Whether ``request`` asks for the model list. Such a request names no model to select a replica of and has no
-    body to seal: the gateway answers it itself, as a router answers it on the router route."""
-    return request.method == "GET" and request.url.path.endswith(MODELS_PATH)
+    """Whether ``request`` asks for the model list: a GET without a body whose path ends with ``MODELS_PATH``.
+    Such a request names no model to select a replica of and has nothing to seal: the gateway answers it itself,
+    as a router answers it on the router route. A GET to such a path that carries a body is handled as any other
+    request, so that a body is never sent unsealed."""
+    return request.method == "GET" and request.url.path.endswith(MODELS_PATH) and not _has_body(request)
+
+
+def _has_body(request: httpx.Request) -> bool:
+    """Whether ``request`` carries a body: anything but an empty body that is in memory. A body that streams is
+    one, whatever it would yield."""
+    return not replayable(request) or bool(request.read())
 
 
 class GatewayTransport(httpx.BaseTransport):

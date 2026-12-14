@@ -1112,6 +1112,28 @@ class TestGatewaySelects:
         assert network.pins == [], "and nothing is verified or sealed"
         client.close()
 
+    def test_a_model_list_request_with_a_body_is_sealed(self, network: Network) -> None:
+        network.replicas = ["replica-1"]
+        network.serve("replica-1")
+        network.handler = network.ehbp.handle
+        client = GatewayHTTPClient(model_pins=PINS, url="https://gateway.example/", user_cache_secret="s")
+        models = "https://gateway.example/v1/models"
+        reply = client.http_client.request("GET", models, headers={MODEL_HEADER: "m"}, content=b"a private body")
+        assert reply.content == b"echo:a private body"
+        asked, sealed = network.requests
+        assert asked.url.path == REPLICA_ATTESTATION_PATH, "it is handled as any other request"
+        assert sealed.headers[SEAL_HEADER] == "replica-1"
+        assert ENCAPSULATED_KEY_HEADER in sealed.headers
+        assert network.ehbp.plaintexts[-1] == b"a private body", "the replica's key opens the body"
+        assert b"a private body" not in sealed.read(), "and the body is not sent unsealed"
+
+        network.requests = []
+        assert client.http_client.get(models).content == b"echo:", "without a body it goes to the gateway as it is"
+        [listing] = network.requests
+        assert SEAL_HEADER not in listing.headers
+        assert ENCAPSULATED_KEY_HEADER not in listing.headers
+        client.close()
+
     def test_keeps_a_bounded_number_of_replicas(self, network: Network, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(_gateway, "MAX_REPLICAS", 1)
         network.replicas = ["replica-1"]

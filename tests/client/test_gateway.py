@@ -1607,6 +1607,14 @@ class TestGatewaySelects:
         assert len(listed.requests) == 8, "any other request goes to a replica"
         assert gateway.sent == ["first"] * 3
 
+        for body in (b"a body", iter([b"a body"])):
+            carrying = httpx.Request("GET", targets[0], headers={MODEL_HEADER: MODEL}, content=body)
+            assert gateway.transport.handle_request(carrying).status_code == 204
+        assert len(listed.requests) == 8, "a request for the model list that carries a body is not sent as it is"
+        assert gateway.sent == ["first"] * 5, "it goes to a replica as any other request, so its body is sealed"
+        empty = httpx.Request("GET", targets[0], content=b"")
+        assert gateway.transport.handle_request(empty).read() == models, "an empty body is no body"
+
         upgrade = httpx.Request("GET", targets[0], headers={"Upgrade": "websocket"})
         with pytest.raises(ConfigurationError, match="WebSocket"):
             gateway.transport.handle_request(upgrade)
@@ -2184,6 +2192,21 @@ async def test_async_gateway_selects(monkeypatch: pytest.MonkeyPatch) -> None:
     assert listed.requests[0].headers["Authorization"] == "Bearer one"
     assert SEAL_HEADER not in listed.requests[0].headers
     assert len(gateway.picks) == asks, "the gateway is asked for no replica"
+
+    async def streamed() -> AsyncIterator[bytes]:
+        yield b"a body"
+
+    sealed = len(gateway.sent)
+    for body in (b"a body", streamed()):
+        carrying = httpx.Request(
+            "GET",
+            "https://gateway.example/v1/models",
+            headers={MODEL_HEADER: MODEL, "Authorization": "Bearer one"},
+            content=body,
+        )
+        assert (await gateway.async_transport.handle_async_request(carrying)).status_code == 204
+    assert len(listed.requests) == 1, "a request for the model list that carries a body is not sent as it is"
+    assert len(gateway.sent) == sealed + 2, "it goes to a replica as any other request"
 
     await gateway.async_transport.aclose()
     with pytest.raises(ConfigurationError, match=CLIENT_CLOSED):

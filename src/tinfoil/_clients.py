@@ -640,8 +640,8 @@ class GatewayHTTPClient:
         """The ``httpx`` client that seals each request to a verified replica of its model. Requests never
         follow redirects: a 3xx response is returned to the caller. Request bodies are read into memory, since a
         sealed body may be sent again after a key rotation or a seal redirect; a multipart upload with an
-        explicit ``X-Tinfoil-Model`` header is the exception and streams. A ``GET`` whose path ends with
-        ``/models`` is not sealed: it goes to the gateway as it is, and the gateway's answer is returned
+        explicit ``X-Tinfoil-Model`` header is the exception and streams. A ``GET`` without a body whose path
+        ends with ``/models`` is not sealed: it goes to the gateway as it is, and the gateway's answer is returned
         unchanged."""
         return self._http_client
 

@@ -8,7 +8,7 @@ A gateway client no longer fetches the gateway's catalog. `GatewayHTTPClient(...
 
 | 0.16.1 | Now |
 | --- | --- |
-| `gateway.models()`, `await gateway.models()` | Removed. Send `GET {base_url}v1/models` through `http_client`, or call `models.list()` on an `OpenAIClient`: the request goes to the gateway as it is, without EHBP, and the gateway's answer, which is not attested, is returned unchanged |
+| `gateway.models()`, `await gateway.models()` | Removed. Send `GET {base_url}v1/models` without a body through `http_client`, or call `models.list()` on an `OpenAIClient`: the request goes to the gateway as it is, without EHBP, and the gateway's answer, which is not attested, is returned unchanged |
 | A constructor that raised `NetworkError` when the catalog could not be fetched | The first request for a model, or `ensure_verified(model)`, raises it |
 | `ReplicaVerification.host`, a replica's host | The label that the gateway names the replica by, which is not a host to connect to; with `catalog=`, still the catalog's host |
 | `X-Tinfoil-Cache-Prefix` keyed on the first message or the instructions | Keyed on what Tinfoil's inference router keys a request on: the `prompt_cache_key`, the tools, the system message and the first user message. A request whose prompt is under 4096 bytes carries no prefix unless it sets a non-empty `prompt_cache_key` |
