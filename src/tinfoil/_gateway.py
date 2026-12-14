@@ -1107,12 +1107,13 @@ class _Shared(Generic[_T]):
 
     def known(self, caller: _Caller, prefix: str) -> list[_Replica]:
         """The replicas that the gateway has named for ``caller``, in the order that a request with ``prefix``
-        tries them."""
+        tries them: by their labels' order. Replicas that share a label, which the gateway named with different
+        entries, are each tried once, under their own entry."""
         assert self.routes is not None
-        by_label: dict[str, _Replica] = {}
-        for replica in self.routes.of(caller):
-            by_label.setdefault(replica.host, replica)
-        return [by_label[label] for label in rank(tuple(by_label), prefix, self.rerouted_host(prefix))]
+        replicas = self.routes.of(caller)
+        labels = tuple(dict.fromkeys(replica.host for replica in replicas))
+        order = {label: place for place, label in enumerate(rank(labels, prefix, self.rerouted_host(prefix)))}
+        return sorted(replicas, key=lambda replica: order[replica.host])
 
     def replicas(self) -> list[ReplicaVerification]:
         """One entry for each retained replica that has been tried, failed replicas included, holding its current

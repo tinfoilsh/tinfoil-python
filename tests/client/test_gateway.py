@@ -1303,9 +1303,15 @@ class SelectingGateway:
         self.answers = list(answers)
         self.named: dict[str, str] = {PROJECT_HEADER: "tinfoil-inference/test"}
         """What the gateway says to verify a replica against."""
+        self.entries: list[dict[str, str]] = []
+        """When not empty, what the gateway says in its nth answer, and in every later one the last, in place of
+        ``named``."""
         self.asked: list[httpx.Request] = []
         self.picks: list[Pick] = []
-        self.broken: set[str] = set()
+        self.broken: set[str | tuple[str, str]] = set()
+        """The labels, or the labels with a reference, whose verification fails."""
+        self.verified: list[tuple[str, str]] = []
+        """The label and the reference of each verification attempt."""
         self.closed: list[str] = []
         """The label of each replica whose connections were closed."""
         self.lifetime = timedelta(hours=1)
@@ -1344,13 +1350,16 @@ class SelectingGateway:
             )
         )
         label = self.answers[min(len(self.picks), len(self.answers)) - 1]
-        return response(200, b"document", {SEAL_HEADER: label, **self.named})
+        named = self.entries[min(len(self.picks), len(self.entries)) - 1] if self.entries else self.named
+        return response(200, b"document", {SEAL_HEADER: label, **named})
 
-    def verify(self, label: str) -> VerifiedFacts:
+    def verify(self, replica: _Replica) -> VerifiedFacts:
         if self.hold is not None:
             assert self.hold.wait(5)
+        label = replica.host
         self.verifications[label] = self.verifications.get(label, 0) + 1
-        if label in self.broken:
+        self.verified.append((label, replica.ref))
+        if label in self.broken or (label, replica.ref) in self.broken:
             raise AttestationError("replica does not verify")
         return verification(label, deadline=datetime.now(UTC) + self.lifetime)
 
@@ -1379,11 +1388,11 @@ class SelectingGateway:
         return Connections(handler)
 
     def build(self, replica: _Replica) -> ReplicaTransport:
-        keyed = AttestedTransport(fake_enclave(lambda: self.verify(replica.host), host=replica.host), EHBPMode())
+        keyed = AttestedTransport(fake_enclave(lambda: self.verify(replica), host=replica.host), EHBPMode())
         return ReplicaTransport(keyed, self.answer(replica.host))
 
     def build_async(self, replica: _Replica) -> AsyncReplicaTransport:
-        enclave = fake_enclave(lambda: self.verify(replica.host), host=replica.host)
+        enclave = fake_enclave(lambda: self.verify(replica), host=replica.host)
         return AsyncReplicaTransport(AsyncAttestedTransport(enclave, AsyncEHBPMode()), self.answer(replica.host))
 
     def files(self, authorization: str = "", prefix: str = "") -> httpx.Request:
@@ -1680,6 +1689,37 @@ class TestGatewaySelects:
         }, "callers are kept by the digest of their header"
         kept = repr((routes._known, vars(gateway.transport._shared), vars(gateway.transport)))
         assert "Bearer" not in kept, "and the header itself is not kept after the request that carried it"
+
+    def test_one_label_named_with_two_entries_is_tried_under_each(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        first, second = "tinfoil-inference/first", "tinfoil-inference/second"
+        unpinned = httpx.Request(
+            "GET", "https://gateway.example/v1/files", headers={MODEL_HEADER: "unpinned", "Authorization": "Bearer one"}
+        )
+
+        gateway = SelectingGateway(monkeypatch, "label")
+        gateway.entries = [{PROJECT_HEADER: first}, {PROJECT_HEADER: second}]
+        gateway.broken = {("label", first)}
+        assert gateway.transport.handle_request(unpinned).status_code == 204
+        assert gateway.verified == [("label", first), ("label", second)], "each answer is tried under its own entry"
+        assert gateway.picks[1].exclude == ("label",)
+        assert [(v.host, v.reference) for v in gateway.transport.replicas()] == [("label", second)]
+
+        # Two answers to concurrent first requests leave a caller with both replicas of the label.
+        gateway = SelectingGateway(monkeypatch, "label")
+        gateway.entries = [{PROJECT_HEADER: first}]
+        gateway.lifetime = timedelta(seconds=0.2)
+        assert gateway.transport.handle_request(unpinned).status_code == 204
+        caller = _Caller.of("unpinned", "Bearer one")
+        routes = gateway.transport._shared.routes
+        assert routes is not None
+        routes.learn(caller, _Replica("label", second, "unpinned"))
+        gateway.lifetime = timedelta(hours=1)
+        gateway.broken = {("label", first)}
+        time.sleep(0.25)
+        assert gateway.transport.handle_request(unpinned).status_code == 204
+        assert gateway.verified.count(("label", second)) == 1, "the caller's other replica of the label is tried"
+        assert len(gateway.picks) == 1, "before the gateway is asked again"
+        assert routes.of(caller) == (_Replica("label", second, "unpinned"),)
 
     def test_a_catalog_keeps_the_gateway_from_being_asked(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(_fetch, "_TRANSPORT", httpx.MockTransport(lambda _: pytest.fail("the gateway was asked")))
