@@ -679,7 +679,8 @@ class GatewayHTTPClient:
     def replicas(self) -> list[ReplicaVerification]:
         """One entry for each replica that the client has tried to verify and still keeps, failed replicas
         included, sorted by host, without I/O. The client keeps at most 256 replicas, and with a ``catalog``
-        only those that the catalog still lists. An entry's ``current`` follows the rule of
+        it gives up those of hosts that a changed catalog no longer lists. An entry's ``current`` follows the
+        rule of
         ``EnclaveHTTPClient.current_verification`` for that replica: the report of the replica's verification
         while it is fresh and has not been discarded, and otherwise None. Its ``last_attempt`` holds the
         replica's most recent attempt, as ``last_verification_attempt`` describes: a failed attempt replaces an
