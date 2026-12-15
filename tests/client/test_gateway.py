@@ -5,6 +5,7 @@ retention, the replicas that the gateway selects, and the request for the model 
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -50,6 +51,7 @@ from tinfoil._gateway import (
     _Replica,
     _Routes,
     bearer_credential,
+    cache_identity,
     cache_prefix,
     cache_salt,
     fetch_catalog,
@@ -77,6 +79,16 @@ SPEC_SALT = "DpKycpNLBpMrAyjpNCVBx66rSpZVwsZJPz5Ty66bBy8"
 SPEC_PREFIX = "bb740d0959bbedefd64313c549e35475238b35a15920b0e05745a5e7a1895ec0"
 SPEC_SECRET = "test-secret"
 SPEC_AUTHORIZATION = "Bearer test-api-key"
+# The client specification's access tokens of the subject test-api-key: one of the type at+jwt, and one of the type
+# application/AT+JWT with other claims and another signature. Then its token of the type JWT, which is no access
+# token, and the salt of that token.
+SPEC_ACCESS_TOKEN = "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkiLCJleHAiOjF9.c2lnbmF0dXJl"
+SPEC_RENEWED_ACCESS_TOKEN = (
+    "eyJhbGciOiJFUzI1NiIsInR5cCI6ImFwcGxpY2F0aW9uL0FUK0pXVCJ9."
+    "eyJleHAiOjIsInN1YiI6InRlc3QtYXBpLWtleSJ9.YW5vdGhlciBzaWduYXR1cmU"
+)
+SPEC_JWT = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkifQ.c2lnbmF0dXJl"
+SPEC_JWT_SALT = "wS6mF4GzU9UiBmthT1fFGDhL0PAgBaPW2pGIs1BID9k"
 CHAT_PATH = "/v1/chat/completions"
 # The client specification's bounds of a cache prefix: the window that the covered fields share, and the prompt
 # size from which a request without a prompt_cache_key has a prefix.
@@ -189,6 +201,29 @@ def cache_scope(
 
 def prefix_of(path: str, body: str) -> str:
     return cache_scope(path, body)[1]
+
+
+def unpadded_base64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+ACCESS_TOKEN_HEADER = b'{"typ":"at+jwt"}'
+SUBJECT_CLAIMS = b'{"sub":"test-api-key"}'
+SIGNATURE = unpadded_base64url(b"signature")
+
+
+def token(header: bytes = ACCESS_TOKEN_HEADER, claims: bytes = SUBJECT_CLAIMS, signature: str = SIGNATURE) -> str:
+    """A token of ``header`` and ``claims`` in unpadded base64url, and of ``signature`` as it is. By default an
+    access token of the subject ``test-api-key``."""
+    return f"{unpadded_base64url(header)}.{unpadded_base64url(claims)}.{signature}"
+
+
+def salt_under(identity: str) -> str:
+    """The cache salt of ``SPEC_SECRET`` under ``identity``, derived without the client."""
+    key = HKDF(
+        algorithm=hashes.SHA256(), length=32, salt=identity.encode(), info=b"tinfoil/client-cache-salt/v2"
+    ).derive(SPEC_SECRET.encode())
+    return unpadded_base64url(key)
 
 
 class TestCatalog:
@@ -561,6 +596,94 @@ class TestRouting:
         assert rank(hosts, SPEC_PREFIX, ordered[2]) == [ordered[2], ordered[0], ordered[1]]
         assert rank(hosts, SPEC_PREFIX, "other.example") == ordered
         assert sorted(rank(hosts, "", "")) == sorted(hosts)
+
+
+class TestCacheIdentity:
+    """The cache salt and the cache prefix are keyed on the subject of an access token, and on any other credential
+    itself."""
+
+    @staticmethod
+    def scope(credential: str) -> tuple[str, str]:
+        return cache_scope(CHAT_PATH, SPEC_BODY.decode(), authorization="Bearer " + credential)
+
+    @pytest.mark.parametrize(
+        "credential",
+        [SPEC_ACCESS_TOKEN, SPEC_RENEWED_ACCESS_TOKEN],
+        ids=["at+jwt", "application/AT+JWT with other claims and another signature"],
+    )
+    def test_access_token_is_keyed_on_its_subject(self, credential: str) -> None:
+        assert cache_identity(credential) == "test-api-key"
+        assert self.scope(credential) == (SPEC_SALT, SPEC_PREFIX)
+
+    def test_each_subject_has_its_own_salt_and_prefix(self) -> None:
+        salt, prefix = self.scope(token(claims=b'{"sub":"another-subject"}'))
+        assert salt == salt_under("another-subject")
+        assert prefix not in ("", SPEC_PREFIX)
+
+    def test_token_of_another_type_is_keyed_on_itself(self) -> None:
+        salt, prefix = self.scope(SPEC_JWT)
+        assert salt == SPEC_JWT_SALT
+        assert prefix not in ("", SPEC_PREFIX)
+
+    @pytest.mark.parametrize(
+        "credential",
+        [
+            f"{unpadded_base64url(ACCESS_TOKEN_HEADER)}.{unpadded_base64url(SUBJECT_CLAIMS)}",
+            token() + "." + SIGNATURE,
+            token(signature=""),
+            token(signature="c2ln+/"),
+            token(signature="c2lnbg=="),
+            token(signature="c"),
+            f".{unpadded_base64url(SUBJECT_CLAIMS)}.{SIGNATURE}",
+            f"{base64.urlsafe_b64encode(ACCESS_TOKEN_HEADER).decode()}.{unpadded_base64url(SUBJECT_CLAIMS)}.{SIGNATURE}",
+            token(header=b"not json"),
+            token(header=b'{"typ":"at+jwt","n":NaN}'),
+            token(header=b'["at+jwt"]'),
+            token(header=b'{"alg":"ES256"}'),
+            token(header=b'{"typ":["at+jwt"]}'),
+            token(header=b'{"typ":"application/application/at+jwt"}'),
+            f"{unpadded_base64url(ACCESS_TOKEN_HEADER)}..{SIGNATURE}",
+            token(claims=b"not json"),
+            token(claims=b'"test-api-key"'),
+            token(claims=b'{"exp":1}'),
+            token(claims=b'{"sub":""}'),
+            token(claims=b'{"sub":["test-api-key"]}'),
+        ],
+        ids=[
+            "two parts",
+            "four parts",
+            "an empty signature",
+            "a signature in the standard alphabet",
+            "a padded signature",
+            "a signature of an impossible length",
+            "an empty header",
+            "a padded header",
+            "a header that is not JSON",
+            "a header with a number that is not JSON",
+            "a header that is not an object",
+            "a header without a type",
+            "a type that is not a string",
+            "a type with the prefix twice",
+            "empty claims",
+            "claims that are not JSON",
+            "claims that are not an object",
+            "no subject",
+            "an empty subject",
+            "a subject that is not a string",
+        ],
+    )
+    def test_credential_that_is_no_access_token_is_keyed_on_itself(self, credential: str) -> None:
+        assert cache_identity(credential) == credential
+        salt, prefix = self.scope(credential)
+        assert salt == salt_under(credential)
+        assert salt != SPEC_SALT
+        assert prefix not in ("", SPEC_PREFIX)
+
+    def test_subject_that_utf8_cannot_encode(self) -> None:
+        """A subject that JSON spells with a lone surrogate is keyed with the replacement character in its place."""
+        salt, prefix = self.scope(token(claims=b'{"sub":"a\\ud800"}'))
+        assert salt == salt_under("a\ufffd")
+        assert prefix not in ("", SPEC_PREFIX)
 
 
 def chat(tools: str, system: str, user: str, rest: str = "") -> str:
@@ -1117,6 +1240,9 @@ class TestSeal:
         assert got == scope("end-user", "Bearer test-api-key", b'{"model":"test-model"}')
         assert scope("client-secret", "Bearer test-api-key", b'{"model":"test-model"}')[0] != got[0]
         assert scope("test-secret", "Bearer test-api-key", SPEC_BODY) == (SPEC_SALT, SPEC_PREFIX)
+        assert scope("test-secret", "Bearer " + SPEC_ACCESS_TOKEN, SPEC_BODY) == (SPEC_SALT, SPEC_PREFIX), (
+            "an access token is keyed on its subject"
+        )
         no_key = scope("test-secret", "", SPEC_BODY)
         assert scope("test-secret", "Basic test-api-key", SPEC_BODY) == no_key
         other = scope("test-secret", "Bearer other-api-key", SPEC_BODY)

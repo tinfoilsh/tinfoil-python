@@ -33,7 +33,7 @@ import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Generic, Protocol, TypeVar
+from typing import Generic, NoReturn, Protocol, TypeVar
 from urllib.parse import quote
 
 import httpx
@@ -126,6 +126,13 @@ MAX_MULTIPART_BODY_SIZE = 64 << 20
 # The engine's cache salt is derived here: no router sits between a gateway client and the engine.
 CACHE_SALT_DOMAIN_TAG = b"tinfoil/client-cache-salt/v2"
 CACHE_ROUTE_DOMAIN_TAG = b"tinfoil/client-cache-route/v3"
+JWT_PARTS = 3
+ACCESS_JWT_TYPE = "at+jwt"
+MEDIA_TYPE_PREFIX = "application/"
+"""An access token has ``JWT_PARTS`` parts and a header whose ``typ`` is ``ACCESS_JWT_TYPE``, in any case, with or
+without ``MEDIA_TYPE_PREFIX``."""
+BASE64_GROUP_CHARS = 4
+"""An unpadded base64url encoding lacks the padding that fills its last group of this many characters."""
 
 PREFIX_WINDOW_BYTES = 1024
 MIN_PREFIX_PROMPT_BYTES = 4096
@@ -435,18 +442,66 @@ def bearer_credential(authorization: str) -> str:
     return credential.strip()
 
 
+_UNPADDED_BASE64URL = re.compile("[A-Za-z0-9_-]+")
+
+
+def _base64url(part: str) -> bytes | None:
+    """The bytes that ``part`` is the unpadded base64url encoding of, and None when it is not one."""
+    if _UNPADDED_BASE64URL.fullmatch(part) is None:
+        return None
+    try:
+        return base64.urlsafe_b64decode(part + "=" * (-len(part) % BASE64_GROUP_CHARS))
+    except ValueError:
+        return None
+
+
+def _not_json(constant: str) -> NoReturn:
+    """Refuses ``NaN`` and the infinities, which the decoder reads and JSON does not have."""
+    raise ValueError(f"{constant} is not JSON")
+
+
+def _json_object(part: str) -> dict[str, object] | None:
+    """The JSON object that ``part`` is the unpadded base64url encoding of, and None when it is not one."""
+    encoded = _base64url(part)
+    if encoded is None:
+        return None
+    try:
+        value = json.loads(encoded.decode(), parse_constant=_not_json)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def cache_identity(api_key: str) -> str:
+    """What the cache salt and the cache prefix of ``api_key`` are keyed on: the subject of an access token, so that
+    a caller keeps both when its token is renewed, and ``api_key`` itself otherwise. Nothing in the token is
+    verified, and the subject authorizes nothing: the replica verifies the token before it serves the request."""
+    parts = api_key.split(".")
+    if len(parts) != JWT_PARTS or not _base64url(parts[2]):
+        return api_key
+    header, claims = _json_object(parts[0]), _json_object(parts[1])
+    if header is None or claims is None:
+        return api_key
+    kind, subject = header.get("typ"), claims.get("sub")
+    if not isinstance(kind, str) or kind.lower().removeprefix(MEDIA_TYPE_PREFIX) != ACCESS_JWT_TYPE:
+        return api_key
+    return subject if isinstance(subject, str) and subject else api_key
+
+
 def _hkdf(secret: str, api_key: str, info: bytes) -> bytes:
-    return HKDF(algorithm=hashes.SHA256(), length=32, salt=api_key.encode(), info=info).derive(secret.encode())
+    salt = _utf8(cache_identity(api_key))
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=info).derive(secret.encode())
 
 
 def cache_salt(secret: str, api_key: str) -> str:
-    """The engine's cache salt for ``secret`` under ``api_key``: unpadded base64url of the derived key."""
+    """The engine's cache salt for ``secret`` under the ``cache_identity`` of ``api_key``: unpadded base64url of
+    the derived key."""
     return base64.urlsafe_b64encode(_hkdf(secret, api_key, CACHE_SALT_DOMAIN_TAG)).rstrip(b"=").decode()
 
 
 def cache_prefix(secret: str, api_key: str, keyed: bytes) -> str:
-    """The routing prefix for ``keyed``, a request's ``prefix_input``, under ``secret`` and ``api_key``: lowercase
-    hex HMAC."""
+    """The routing prefix for ``keyed``, a request's ``prefix_input``, under ``secret`` and the ``cache_identity``
+    of ``api_key``: lowercase hex HMAC."""
     key = _hkdf(secret, api_key, CACHE_ROUTE_DOMAIN_TAG)
     return hmac.new(key, keyed, hashlib.sha256).hexdigest()
 
@@ -1722,6 +1777,7 @@ __all__ = [
     "ModelPin",
     "ReplicaVerification",
     "bearer_credential",
+    "cache_identity",
     "cache_prefix",
     "cache_salt",
     "fetch_catalog",
