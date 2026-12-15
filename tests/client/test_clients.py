@@ -1092,6 +1092,27 @@ class TestGatewaySelects:
         client.close()
 
     @pytest.mark.parametrize(
+        "body",
+        [{"messages": []}, {"model": "", "messages": []}, {"model": None}, ["m"]],
+        ids=["no model", "an empty model", "a model that is not a string", "a body that is not an object"],
+    )
+    @pytest.mark.asyncio
+    async def test_a_request_that_names_no_model_reaches_no_gateway(self, network: Network, body: object) -> None:
+        client = GatewayHTTPClient(model_pins=PINS, url="https://gateway.example/", user_cache_secret="s")
+        async_client = await AsyncGatewayHTTPClient.create(
+            model_pins=PINS, url="https://gateway.example/", user_cache_secret="s"
+        )
+        with pytest.raises(ConfigurationError, match="request names no model"):
+            client.http_client.post(CHAT, json=body, headers={"Authorization": "Bearer one"})
+        with pytest.raises(ConfigurationError, match="request names no model"):
+            await async_client.http_client.post(CHAT, json=body, headers={"Authorization": "Bearer one"})
+        with pytest.raises(ConfigurationError, match="request names no model"):
+            client.http_client.get("https://gateway.example/v1/files")
+        assert network.requests == [], "the gateway receives nothing"
+        client.close()
+        await async_client.close()
+
+    @pytest.mark.parametrize(
         "location", ["https://elsewhere.example/replica-attestation", "https://gateway.example/elsewhere"]
     )
     def test_a_redirect_of_the_request_for_a_replica_is_not_followed(self, network: Network, location: str) -> None:

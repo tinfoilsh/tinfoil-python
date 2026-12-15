@@ -1910,6 +1910,41 @@ class TestGatewaySelects:
         assert len(gateway.picks) == 1, "before the gateway is asked again"
         assert routes.of(caller) == (_Replica("label", second, "unpinned"),)
 
+    @pytest.mark.parametrize(
+        "request_of",
+        [
+            lambda: httpx.Request("GET", "https://gateway.example/v1/files", headers={"Authorization": "Bearer one"}),
+            lambda: httpx.Request("POST", "https://gateway.example/v1/chat/completions", json={"messages": []}),
+            lambda: httpx.Request("POST", "https://gateway.example/v1/chat/completions", json={"model": ""}),
+            lambda: httpx.Request("POST", "https://gateway.example/v1/chat/completions", json={"model": 7}),
+            lambda: httpx.Request("POST", "https://gateway.example/v1/chat/completions", json=["test-model"]),
+            lambda: httpx.Request("GET", "https://gateway.example/v1/files", headers={MODEL_HEADER: " "}),
+        ],
+        ids=[
+            "no body and no header",
+            "a body without a model",
+            "an empty model",
+            "a model that is not a string",
+            "a body that is not an object",
+            "a blank header",
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_request_that_names_no_model_reaches_no_gateway(
+        self, monkeypatch: pytest.MonkeyPatch, request_of: Callable[[], httpx.Request]
+    ) -> None:
+        gateway = SelectingGateway(monkeypatch, "first")
+        with pytest.raises(ConfigurationError, match="request names no model"):
+            gateway.transport.handle_request(request_of())
+        with pytest.raises(ConfigurationError, match="request names no model"):
+            await gateway.async_transport.handle_async_request(request_of())
+        with pytest.raises(ConfigurationError, match="request names no model"):
+            gateway.transport.ensure_verified("")
+        with pytest.raises(ConfigurationError, match="request names no model"):
+            await gateway.async_transport.ensure_verified("")
+        assert gateway.picks == [], "the gateway receives nothing"
+        assert gateway.sent == []
+
     def test_a_catalog_keeps_the_gateway_from_being_asked(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(_fetch, "_TRANSPORT", httpx.MockTransport(lambda _: pytest.fail("the gateway was asked")))
         sent: list[tuple[str, str]] = []
@@ -2015,6 +2050,22 @@ class TestFetchReplica:
         assert isinstance(err.value.__cause__, NetworkError)
         with pytest.raises(ConfigurationError, match="nonce must be 32 bytes"):
             fetch_replica("https://gateway.example/", "m", self.KEY, "", self.NONCE[:8], [])
+
+    @pytest.mark.parametrize("model", ["", " ", "\t"], ids=["empty", "a space", "a tab"])
+    @pytest.mark.asyncio
+    async def test_a_request_that_cannot_be_made_reaches_no_gateway(
+        self, monkeypatch: pytest.MonkeyPatch, model: str
+    ) -> None:
+        recorder = Recorder(lambda _: pytest.fail("the gateway was asked"))
+        monkeypatch.setattr(_fetch, "_TRANSPORT", recorder.transport)
+        monkeypatch.setattr(_fetch, "_ASYNC_TRANSPORT", recorder.async_transport)
+        with pytest.raises(ConfigurationError, match="request names no model"):
+            fetch_replica("https://gateway.example/", model, self.KEY, "", self.NONCE, [])
+        with pytest.raises(ConfigurationError, match="request names no model"):
+            await fetch_replica_async("https://gateway.example/", model, self.KEY, "", self.NONCE, [])
+        with pytest.raises(ConfigurationError, match="nonce must be 32 bytes"):
+            fetch_replica("https://gateway.example/", "m", self.KEY, "", self.NONCE[:8], [])
+        assert recorder.requests == []
 
     @pytest.mark.parametrize(
         "location",

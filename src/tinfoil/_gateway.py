@@ -923,7 +923,10 @@ def _replica_request(
     """The URL and the headers that ask the gateway for a replica for a request for ``model`` under the header
     ``authorization`` with ``prefix``: what the gateway routes a request by, and the SDK identity headers. Unlike a
     relayed attestation fetch it carries the credential, because the gateway selects among the replicas that serve
-    the credential's owner."""
+    the credential's owner. A request that names no model is a ConfigurationError: the gateway has no replica to
+    select for it."""
+    if not model.strip():
+        raise ConfigurationError("request names no model")
     try:
         url = replica_attestation_url(gateway_url, nonce, exclude)
     except ValueError as err:

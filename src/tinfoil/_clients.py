@@ -641,7 +641,7 @@ class GatewayHTTPClient:
         sealed body may be sent again after a key rotation or a seal redirect; a multipart upload with an
         explicit ``X-Tinfoil-Model`` header is the exception and streams. A ``GET`` without a body whose path
         ends with ``/models`` is not sealed: it goes to the gateway as it is, and the gateway's answer is returned
-        unchanged."""
+        unchanged. A request that names no model for the gateway to select a replica of is a ConfigurationError."""
         return self._http_client
 
     @property
