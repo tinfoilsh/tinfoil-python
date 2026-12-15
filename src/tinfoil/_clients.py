@@ -561,8 +561,9 @@ class GatewayHTTPClient:
     served only from the ``tinfoil-inference`` config registry project that
     the gateway, or the ``catalog``, names for it, which its replicas are
     verified against; a
-    request for any other model fails with ``ConfigurationError`` without
-    contacting a replica. ``policy``, a ``tinfoil.verifier.Policy``, is the
+    request for a model that they name anything else for, or that the
+    ``catalog`` lacks, fails with ``ConfigurationError`` without contacting a
+    replica. ``policy``, a ``tinfoil.verifier.Policy``, is the
     verification policy for models without a pin and for pins that set none,
     and is checked even when every pin sets its own; a pin's own policy
     replaces it entirely for that model. ``verification_check`` is called with each
