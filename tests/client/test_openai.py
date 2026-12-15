@@ -484,6 +484,40 @@ class TestErrors:
         assert tinfoil_error(err.value) is None
         client.close()
 
+    @pytest.mark.asyncio
+    async def test_a_gateways_refusal_to_select_a_replica_is_an_api_error(self, offline: Recorder) -> None:
+        """A gateway that refuses to select a replica has answered the request, so the library raises its own error
+        for that answer, as it does for any other, and retries it as it does any other."""
+        unserved = b'{"error":{"message":"model not found","code":"model_not_found"}}'
+        offline.handler = lambda _: response(404, unserved, {"Content-Type": "application/json"})
+        messages: Any = [{"role": "user", "content": "hi"}]
+        client = OpenAIClient(GatewayHTTPClient(url="https://gateway.example/"), api_key="k", max_retries=2)
+        async_client = AsyncOpenAIClient(
+            await AsyncGatewayHTTPClient.create(url="https://gateway.example/"), api_key="k", max_retries=2
+        )
+        with pytest.raises(openai.NotFoundError) as err:
+            client.chat.completions.create(model="absent", messages=messages)
+        with pytest.raises(openai.NotFoundError) as async_err:
+            await async_client.chat.completions.create(model="absent", messages=messages)
+        for raised in (err.value, async_err.value):
+            assert raised.status_code == 404
+            assert raised.body == {"message": "model not found", "code": "model_not_found"}
+            assert not isinstance(raised, TinfoilError)
+            assert tinfoil_error(raised) is None
+        assert [(asked.url.path, asked.headers["X-Tinfoil-Model"]) for asked in offline.requests] == [
+            ("/replica-attestation", "absent")
+        ] * 2, "the library does not retry a model that is not found, and nothing else is sent"
+
+        offline.requests.clear()
+        offline.handler = lambda _: response(503, b"{}", {"Content-Type": "application/json", "Retry-After-Ms": "1"})
+        with pytest.raises(openai.InternalServerError) as unavailable:
+            client.chat.completions.create(model="absent", messages=messages)
+        assert unavailable.value.status_code == 503
+        assert unavailable.value.response.headers["Retry-After-Ms"] == "1"
+        assert len(offline.requests) == 3, "the library retries the answer as it retries any server error"
+        client.close()
+        await async_client.close()
+
     def test_client_errors_reach_the_caller(self, offline: Recorder) -> None:
         """The library reports only its HTTP stack's errors as connection errors, so a client error raised from
         the transport reaches the caller as itself, with or without the library's retries."""

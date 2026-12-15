@@ -30,14 +30,6 @@ _TRANSPORT: httpx.BaseTransport | None = None
 _ASYNC_TRANSPORT: httpx.AsyncBaseTransport | None = None
 
 
-class StatusError(Exception):
-    """The cause of the NetworkError that a fetch raises for a response whose status is not a success."""
-
-    def __init__(self, url: str, status_code: int, reason_phrase: str) -> None:
-        super().__init__(f"HTTP GET {url}: {status_code} {reason_phrase}")
-        self.status_code = status_code
-
-
 def document_url(host: str, relay: str, nonce: bytes) -> str:
     """Where the attestation document of ``host`` is fetched with ``nonce``: from ``host`` itself, or from
     ``relay``, which forwards the request to ``host``, when ``relay`` is not empty. Both are a host with an
@@ -169,7 +161,7 @@ def get_bounded(
     without a content coding, and a response that still arrives with one is refused unread: httpx would decode it
     before the size check, so a small compressed body could expand far past ``max_bytes`` in memory. A status
     outside ``ok`` is a NetworkError, as is everything else that fails."""
-    body, _ = get_bounded_with_headers(
+    _, _, body = get_bounded_answer(
         url, timeout=timeout, deadline=deadline, overall=overall, max_bytes=max_bytes, headers=headers, ok=ok
     )
     return body
@@ -186,13 +178,13 @@ async def get_bounded_async(
     ok: tuple[int, int] = (200, 299),
 ) -> bytes:
     """``get_bounded`` on the event loop."""
-    body, _ = await get_bounded_with_headers_async(
+    _, _, body = await get_bounded_answer_async(
         url, timeout=timeout, deadline=deadline, overall=overall, max_bytes=max_bytes, headers=headers, ok=ok
     )
     return body
 
 
-def get_bounded_with_headers(
+def get_bounded_answer(
     url: str,
     *,
     timeout: TimeoutTypes,
@@ -202,10 +194,12 @@ def get_bounded_with_headers(
     headers: Mapping[str, str] | None = None,
     ok: tuple[int, int] = (200, 299),
     follow_redirects: bool = True,
-) -> tuple[bytes, httpx.Headers]:
-    """``get_bounded``, which also returns the headers of the response that the body came from. Without
-    ``follow_redirects`` no redirect is followed: a redirect is a status outside ``ok``, and nothing is sent to its
-    target."""
+    refusals: bool = False,
+) -> tuple[int, httpx.Headers, bytes]:
+    """``get_bounded``, which returns the status and the headers of the response before the body that came from it.
+    Without ``follow_redirects`` no redirect is followed: a redirect is a status outside ``ok``, and nothing is sent
+    to its target. With ``refusals`` a response with a client or server error status is returned as one with a
+    status in ``ok`` is, read within the same bounds."""
     bound = _Deadline(overall, deadline)
     try:
         with httpx.Client(
@@ -222,9 +216,10 @@ def get_bounded_with_headers(
                         redirects += 1
                         request = _redirect(response, redirects)
                         continue
-                    _check_status(response, url, ok)
+                    _check_status(response, url, ok, refusals)
                     _check_encoding(response, url)
-                    return _read(response.iter_bytes(), bound, url, overall, max_bytes), response.headers
+                    body = _read(response.iter_bytes(), bound, url, overall, max_bytes)
+                    return response.status_code, response.headers, body
                 finally:
                     response.close()
     except TinfoilError:
@@ -233,7 +228,7 @@ def get_bounded_with_headers(
         raise wrap_network(err) from err
 
 
-async def get_bounded_with_headers_async(
+async def get_bounded_answer_async(
     url: str,
     *,
     timeout: TimeoutTypes,
@@ -243,8 +238,9 @@ async def get_bounded_with_headers_async(
     headers: Mapping[str, str] | None = None,
     ok: tuple[int, int] = (200, 299),
     follow_redirects: bool = True,
-) -> tuple[bytes, httpx.Headers]:
-    """``get_bounded_with_headers`` on the event loop."""
+    refusals: bool = False,
+) -> tuple[int, httpx.Headers, bytes]:
+    """``get_bounded_answer`` on the event loop."""
     bound = _Deadline(overall, deadline)
     try:
         async with httpx.AsyncClient(
@@ -261,9 +257,10 @@ async def get_bounded_with_headers_async(
                         redirects += 1
                         request = _redirect(response, redirects)
                         continue
-                    _check_status(response, url, ok)
+                    _check_status(response, url, ok, refusals)
                     _check_encoding(response, url)
-                    return await _aread(response.aiter_bytes(), bound, url, overall, max_bytes), response.headers
+                    body = await _aread(response.aiter_bytes(), bound, url, overall, max_bytes)
+                    return response.status_code, response.headers, body
                 finally:
                     await response.aclose()
     except TinfoilError:
@@ -345,9 +342,10 @@ def _check_encoding(response: httpx.Response, url: str) -> None:
         raise network_error(f"HTTP GET {url}: refusing a body sent with a content coding other than identity")
 
 
-def _check_status(response: httpx.Response, url: str, ok: tuple[int, int]) -> None:
-    if not ok[0] <= response.status_code <= ok[1]:
-        raise network_error(StatusError(url, response.status_code, response.reason_phrase))
+def _check_status(response: httpx.Response, url: str, ok: tuple[int, int], refusals: bool) -> None:
+    if ok[0] <= response.status_code <= ok[1] or (refusals and response.is_error):
+        return
+    raise network_error(f"HTTP GET {url}: {response.status_code} {response.reason_phrase}")
 
 
 def _read(chunks: Iterator[bytes], bound: _Deadline, url: str, overall: float, max_bytes: int) -> bytes:
@@ -381,16 +379,15 @@ __all__ = [
     "FETCH_TIMEOUT",
     "MAX_DOCUMENT_BYTES",
     "MAX_REDIRECTS",
-    "StatusError",
     "document_url",
     "fetch_document",
     "fetch_document_async",
     "fetch_document_at",
     "fetch_document_at_async",
     "get_bounded",
+    "get_bounded_answer",
+    "get_bounded_answer_async",
     "get_bounded_async",
-    "get_bounded_with_headers",
-    "get_bounded_with_headers_async",
     "is_authority",
     "relay_document_url",
 ]

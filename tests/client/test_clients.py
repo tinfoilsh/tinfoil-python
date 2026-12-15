@@ -1078,18 +1078,85 @@ class TestGatewaySelects:
         assert client.replicas() == []
         client.close()
 
-    def test_a_model_that_the_gateway_does_not_serve_is_a_configuration_error(self, network: Network) -> None:
-        network.handler = lambda _: response(404)
+    @pytest.mark.parametrize(
+        ("status", "headers", "body"),
+        [
+            (404, {"Content-Type": "application/json"}, b'{"error":{"message":"model not found"}}'),
+            (503, {"Content-Type": "application/json", "Retry-After": "7"}, b'{"error":{"message":"no replica"}}'),
+        ],
+        ids=["a model that the gateway does not serve", "a model without a healthy replica"],
+    )
+    @pytest.mark.asyncio
+    async def test_the_gateways_refusal_to_select_a_replica_is_the_requests_response(
+        self, network: Network, status: int, headers: dict[str, str], body: bytes
+    ) -> None:
+        """The gateway answered the request before any replica was chosen for it, so its answer is returned as an
+        API error is, and the client raises nothing."""
+        network.handler = lambda _: response(status, body, headers)
+        client = GatewayHTTPClient(url="https://gateway.example/", user_cache_secret="s")
+        async_client = await AsyncGatewayHTTPClient.create(url="https://gateway.example/", user_cache_secret="s")
+        credential = {"Authorization": "Bearer one"}
+        replies = [
+            client.http_client.post(CHAT, json={**KEYED, "model": "absent"}, headers=credential),
+            await async_client.http_client.post(CHAT, json={**KEYED, "model": "absent"}, headers=credential),
+        ]
+        for reply in replies:
+            assert reply.status_code == status
+            assert {name: reply.headers[name] for name in headers} == headers
+            assert reply.content == body
+            assert reply.elapsed >= timedelta(0), "the response is complete, as one that a connection returned"
+        for asked in network.requests:
+            assert (asked.headers[MODEL_HEADER], asked.headers["Authorization"]) == ("absent", "Bearer one")
+            assert asked.headers[CACHE_PREFIX_HEADER]
+        assert paths(network) == [REPLICA_ATTESTATION_PATH] * 2, "nothing is sealed, and no replica is contacted"
+        assert network.pins == [], "nothing is verified"
+        assert client.replicas() == [] == async_client.replicas()
+
+        with client.http_client.stream("POST", CHAT, json={"model": "absent"}) as streamed:
+            assert (streamed.status_code, b"".join(streamed.iter_bytes())) == (status, body)
+        client.close()
+        await async_client.close()
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_fails_a_verification_that_no_request_started(self, network: Network) -> None:
         client = GatewayHTTPClient(url="https://gateway.example/")
-        with pytest.raises(ConfigurationError, match='model "absent" is not served by the gateway'):
-            client.http_client.post(CHAT, json={"model": "absent"})
+        async_client = await AsyncGatewayHTTPClient.create(url="https://gateway.example/")
+        network.handler = lambda _: response(404, b'{"error":{"message":"model not found"}}')
         with pytest.raises(ConfigurationError, match='model "absent" is not served by the gateway'):
             client.ensure_verified("absent")
+        with pytest.raises(ConfigurationError, match='model "absent" is not served by the gateway'):
+            await async_client.ensure_verified("absent")
         for status in (401, 500, 503):
             network.handler = fixed_status(status)
-            with pytest.raises(NetworkError, match=str(status)):
-                client.http_client.post(CHAT, json={"model": "absent"})
+            with pytest.raises(NetworkError, match=f"gateway refused to select a replica.*{status}"):
+                client.ensure_verified("absent")
+            with pytest.raises(NetworkError, match=f"gateway refused to select a replica.*{status}"):
+                await async_client.reverify("absent")
+        assert set(paths(network)) == {REPLICA_ATTESTATION_PATH}
         client.close()
+        await async_client.close()
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_does_not_replace_a_replicas_failed_verification(self, network: Network) -> None:
+        """The gateway has no replica left for the request once the client excludes the one that failed, and
+        answers 404."""
+        network.replicas = ["bad"]
+        network.documents["bad"] = AttestationError("document fails verification")
+        client = GatewayHTTPClient(url="https://gateway.example/", user_cache_secret="s")
+        async_client = await AsyncGatewayHTTPClient.create(url="https://gateway.example/", user_cache_secret="s")
+        with pytest.raises(AttestationError, match="document fails verification"):
+            client.http_client.post(CHAT, json={"model": "m"})
+        with pytest.raises(AttestationError, match="document fails verification"):
+            await async_client.http_client.post(CHAT, json={"model": "m"})
+        for first, second in (network.requests[:2], network.requests[2:]):
+            assert "exclude" not in first.url.params
+            assert second.url.params["exclude"] == "bad"
+        assert paths(network) == [REPLICA_ATTESTATION_PATH] * 4, "nothing is sealed"
+        [reported] = client.replicas()
+        assert (reported.host, reported.current) == ("bad", None)
+        assert isinstance(reported.last_attempt[1], AttestationError)
+        client.close()
+        await async_client.close()
 
     @pytest.mark.parametrize(
         "body",

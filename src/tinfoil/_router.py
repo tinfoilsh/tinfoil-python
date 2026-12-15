@@ -16,8 +16,8 @@ from tinfoil._errors import ConfigurationError, TinfoilError, configuration_erro
 from tinfoil._fetch import (
     FETCH_TIMEOUT,
     MAX_DOCUMENT_BYTES,
-    get_bounded_with_headers,
-    get_bounded_with_headers_async,
+    get_bounded_answer,
+    get_bounded_answer_async,
 )
 from tinfoil._sdkinfo import attestation_headers
 from tinfoil._transport import AsyncAttestedTransport, AttestedTransport
@@ -189,7 +189,7 @@ def fetch_router_attestation(
     ``MAX_DOCUMENT_BYTES``, and no redirect to a URL that is not HTTPS. A missing, repeated or invalid
     ``HOST_HEADER`` is a NetworkError, as is any other failure to fetch; a URL that cannot be built is a
     ConfigurationError."""
-    body, headers = get_bounded_with_headers(
+    _, headers, body = get_bounded_answer(
         _url(base_url, nonce, exclude),
         timeout=timeout,
         deadline=deadline,
@@ -209,7 +209,7 @@ async def fetch_router_attestation_async(
     deadline: float | None = None,
 ) -> tuple[str, bytes]:
     """``fetch_router_attestation`` on the event loop."""
-    body, headers = await get_bounded_with_headers_async(
+    _, headers, body = await get_bounded_answer_async(
         _url(base_url, nonce, exclude),
         timeout=timeout,
         deadline=deadline,

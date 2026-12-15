@@ -1437,6 +1437,31 @@ def kept_text(root: object) -> Iterator[str | bytes]:
                 pending.extend(getattr(item, name) for name in names if hasattr(item, name))
 
 
+REFUSALS = [
+    (404, {"Content-Type": "application/json"}, b'{"error":{"message":"model not found","code":"model_not_found"}}'),
+    (503, {"Content-Type": "application/json", "Retry-After": "7"}, b'{"error":{"message":"no healthy replica"}}'),
+    (401, {"Content-Type": "text/plain", "WWW-Authenticate": "Bearer"}, b"no such key"),
+]
+"""Answers by which a gateway refuses to select a replica: their status, headers and body."""
+REFUSAL_IDS = ["a model that is not served", "no healthy replica", "a credential that is not accepted"]
+
+
+def selected(answer: tuple[str, CatalogEntry, bytes] | httpx.Response) -> tuple[str, CatalogEntry, bytes]:
+    """The replica that the gateway's ``answer`` names, which is not a refusal."""
+    assert not isinstance(answer, httpx.Response), "the gateway refused to select a replica"
+    return answer
+
+
+def assert_is_refusal(reply: object, status: int, headers: dict[str, str], body: bytes) -> None:
+    """Checks that ``reply`` is the gateway's refusal as it was sent: its status, each of its headers and its
+    body."""
+    assert isinstance(reply, httpx.Response), "the refusal is an answer, not a replica"
+    assert reply.status_code == status
+    for name, value in headers.items():
+        assert reply.headers[name] == value
+    assert reply.read() == body
+
+
 class Pick(NamedTuple):
     """One request for a replica that a ``SelectingGateway`` received."""
 
@@ -1448,9 +1473,9 @@ class Pick(NamedTuple):
 
 class SelectingGateway:
     """A gateway that selects replicas, behind the fetch seam, and the transports that ask it. It answers the nth
-    request for a replica with the nth of ``answers``, and every later one with the last. Each replica verifies
-    through a real attested transport unless it is in ``broken``, and answers a request as ``reply`` says, or
-    with 204."""
+    request for a replica with the nth of ``answers``, and every later one with the last, unless ``refuse`` gives
+    another answer for it. Each replica verifies through a real attested transport unless it is in ``broken``, and
+    answers a request as ``reply`` says, or with 204."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, *answers: str) -> None:
         self.answers = list(answers)
@@ -1474,6 +1499,8 @@ class SelectingGateway:
         self.verifications: dict[str, int] = {}
         self.sent: list[str] = []
         self.reply: Callable[[str], httpx.Response | None] = lambda _: None
+        self.refuse: Callable[[Pick], httpx.Response | None] = lambda _: None
+        """Gives the answer by which the gateway refuses to select a replica for a request, or None to select."""
         asks = httpx.MockTransport(self.pick)
         unused = httpx.MockTransport(lambda _: pytest.fail("a replica's own transport was used"))
         for module, name, transport in (
@@ -1502,6 +1529,9 @@ class SelectingGateway:
                 tuple(exclude.split(",")) if exclude else (),
             )
         )
+        refusal = self.refuse(self.picks[-1])
+        if refusal is not None:
+            return refusal
         label = self.answers[min(len(self.picks), len(self.answers)) - 1]
         named = self.entries[min(len(self.picks), len(self.entries)) - 1] if self.entries else self.named
         return response(200, b"document", {SEAL_HEADER: label, **named})
@@ -1910,6 +1940,86 @@ class TestGatewaySelects:
         assert len(gateway.picks) == 1, "before the gateway is asked again"
         assert routes.of(caller) == (_Replica("label", second, "unpinned"),)
 
+    @pytest.mark.parametrize(("status", "headers", "body"), REFUSALS, ids=REFUSAL_IDS)
+    @pytest.mark.asyncio
+    async def test_the_gateways_refusal_to_select_a_replica_answers_the_request(
+        self, monkeypatch: pytest.MonkeyPatch, status: int, headers: dict[str, str], body: bytes
+    ) -> None:
+        gateway = SelectingGateway(monkeypatch, "first")
+        gateway.refuse = lambda _: response(status, body, headers)
+
+        def chat_request() -> httpx.Request:
+            return httpx.Request(
+                "POST",
+                "https://gateway.example/v1/chat/completions",
+                headers={"Content-Type": "application/json", "Authorization": "Bearer one"},
+                content=SPEC_BODY,
+            )
+
+        assert_is_refusal(gateway.transport.handle_request(chat_request()), status, headers, body)
+        assert_is_refusal(await gateway.async_transport.handle_async_request(chat_request()), status, headers, body)
+        assert [(pick.model, pick.authorization, pick.exclude) for pick in gateway.picks] == [
+            (MODEL, "Bearer one", ())
+        ] * 2, "each request asks the gateway once"
+        assert gateway.verifications == {}, "nothing is verified"
+        assert gateway.sent == [], "and nothing is sealed or sent to a replica"
+        assert gateway.transport.replicas() == [] == gateway.async_transport.replicas()
+
+        gateway.refuse = lambda _: None
+        assert gateway.request("Bearer one") == "first", "a refusal is not kept: the next request asks again"
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_fails_a_verification_that_no_request_started(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway = SelectingGateway(monkeypatch, "first")
+        gateway.refuse = lambda _: response(404, b'{"error":{"message":"model not found"}}')
+        unserved = 'model "test-model" is not served by the gateway'
+        with pytest.raises(ConfigurationError, match=unserved):
+            gateway.transport.ensure_verified(MODEL)
+        with pytest.raises(ConfigurationError, match=unserved):
+            gateway.transport.reverify(MODEL)
+        with pytest.raises(ConfigurationError, match=unserved):
+            await gateway.async_transport.ensure_verified(MODEL)
+        with pytest.raises(ConfigurationError, match=unserved):
+            await gateway.async_transport.reverify(MODEL)
+
+        def refusing(status: int) -> Callable[[Pick], httpx.Response]:
+            return lambda _: response(status, headers={"Retry-After": "7"})
+
+        for status in (401, 500, 503):
+            gateway.refuse = refusing(status)
+            refused = f'gateway refused to select a replica of model "test-model": {status}'
+            with pytest.raises(NetworkError, match=refused):
+                gateway.transport.ensure_verified(MODEL)
+            with pytest.raises(NetworkError, match=refused):
+                await gateway.async_transport.ensure_verified(MODEL)
+        assert gateway.verifications == {}
+        assert all(pick == Pick(MODEL, "", "", ()) for pick in gateway.picks)
+
+    @pytest.mark.parametrize(("status", "headers", "body"), REFUSALS, ids=REFUSAL_IDS)
+    @pytest.mark.asyncio
+    async def test_a_refusal_does_not_replace_a_replicas_failed_verification(
+        self, monkeypatch: pytest.MonkeyPatch, status: int, headers: dict[str, str], body: bytes
+    ) -> None:
+        """The gateway refuses to select another replica once the request excludes the one that failed."""
+        gateway = SelectingGateway(monkeypatch, "bad")
+        gateway.broken = {"bad"}
+        gateway.refuse = lambda pick: response(status, body, headers) if pick.exclude else None
+        with pytest.raises(AttestationError, match="replica does not verify"):
+            gateway.transport.handle_request(gateway.files("Bearer one"))
+        with pytest.raises(AttestationError, match="replica does not verify"):
+            await gateway.async_transport.handle_async_request(gateway.files("Bearer one"))
+        with pytest.raises(AttestationError, match="replica does not verify"):
+            gateway.transport.ensure_verified(MODEL)
+        with pytest.raises(AttestationError, match="replica does not verify"):
+            await gateway.async_transport.ensure_verified(MODEL)
+        assert [pick.exclude for pick in gateway.picks] == [(), ("bad",)] * 4, "the gateway is asked once more"
+        assert gateway.sent == [], "nothing is sent to the replica that failed verification"
+        [reported] = gateway.transport.replicas()
+        assert (reported.host, reported.current) == ("bad", None)
+        assert isinstance(reported.last_attempt[1], AttestationError)
+
     @pytest.mark.parametrize(
         "request_of",
         [
@@ -1998,8 +2108,10 @@ class TestFetchReplica:
         answer = {SEAL_HEADER: self.LABEL, PROJECT_HEADER: "tinfoil-inference/m"}
         recorder = Recorder(lambda _: response(200, b"document", answer))
         monkeypatch.setattr(_fetch, "_TRANSPORT", recorder.transport)
-        label, entry, document = fetch_replica(
-            "https://gateway.example/mount/", "m", self.KEY, "prefix", self.NONCE, ["a", "b.example:8443"]
+        label, entry, document = selected(
+            fetch_replica(
+                "https://gateway.example/mount/", "m", self.KEY, "prefix", self.NONCE, ["a", "b.example:8443"]
+            )
         )
         asked = recorder.requests[-1]
         root = "https://gateway.example/mount/replica-attestation?nonce=" + self.NONCE.hex()
@@ -2016,7 +2128,7 @@ class TestFetchReplica:
         assert document == b"document"
 
         recorder.handler = lambda _: response(200, b"document", {**answer, REPO_HEADER: "tinfoilsh/m"})
-        _, entry, _ = fetch_replica("https://gateway.example", "m", "", "", self.NONCE, [])
+        _, entry, _ = selected(fetch_replica("https://gateway.example", "m", "", "", self.NONCE, []))
         asked = recorder.requests[-1]
         assert str(asked.url) == "https://gateway.example/replica-attestation?nonce=" + self.NONCE.hex()
         assert "Authorization" not in asked.headers, "no credential is invented for a caller without one"
@@ -2030,9 +2142,10 @@ class TestFetchReplica:
             (httpx.Response(200, headers=[(SEAL_HEADER, "a"), (SEAL_HEADER, "b")], content=b"document"), "named 2"),
             (httpx.Response(200, headers={SEAL_HEADER: "a/b"}, content=b"document"), "invalid label"),
             (httpx.Response(200, headers={SEAL_HEADER: "https://a.example"}, content=b"document"), "invalid label"),
-            (httpx.Response(503, headers={SEAL_HEADER: "a"}), "503"),
+            (httpx.Response(304, headers={SEAL_HEADER: "a"}), "304"),
+            (httpx.Response(600, headers={SEAL_HEADER: "a"}), "600"),
         ],
-        ids=["no label", "two labels", "a path", "a URL", "an error status"],
+        ids=["no label", "two labels", "a path", "a URL", "a status that redirects nowhere", "an unknown status"],
     )
     def test_refuses_an_answer_that_names_no_replica(
         self, monkeypatch: pytest.MonkeyPatch, answer: httpx.Response, message: str
@@ -2041,15 +2154,30 @@ class TestFetchReplica:
         with pytest.raises(NetworkError, match=message):
             fetch_replica("https://gateway.example/", "m", self.KEY, "", self.NONCE, [])
 
-    def test_a_model_that_the_gateway_does_not_serve_is_the_callers_to_fix(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(("status", "headers", "body"), REFUSALS, ids=REFUSAL_IDS)
+    @pytest.mark.asyncio
+    async def test_an_error_status_is_the_gateways_refusal(
+        self, monkeypatch: pytest.MonkeyPatch, status: int, headers: dict[str, str], body: bytes
     ) -> None:
-        monkeypatch.setattr(_fetch, "_TRANSPORT", httpx.MockTransport(lambda _: response(404)))
-        with pytest.raises(ConfigurationError, match='model "m" is not served by the gateway') as err:
+        """The refusal is returned as it is, a label that it carries included, for the caller to pass on."""
+        refuse = httpx.MockTransport(lambda _: response(status, body, {**headers, SEAL_HEADER: self.LABEL}))
+        monkeypatch.setattr(_fetch, "_TRANSPORT", refuse)
+        monkeypatch.setattr(_fetch, "_ASYNC_TRANSPORT", refuse)
+        assert_is_refusal(
+            fetch_replica("https://gateway.example/", "m", self.KEY, "", self.NONCE, []), status, headers, body
+        )
+        assert_is_refusal(
+            await fetch_replica_async("https://gateway.example/", "m", self.KEY, "", self.NONCE, []),
+            status,
+            headers,
+            body,
+        )
+
+    def test_a_refusal_is_read_within_the_bounds_of_the_fetch(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(_gateway, "MAX_DOCUMENT_BYTES", 8)
+        monkeypatch.setattr(_fetch, "_TRANSPORT", httpx.MockTransport(lambda _: response(503, b"x" * 9)))
+        with pytest.raises(NetworkError, match="exceeds 8 bytes"):
             fetch_replica("https://gateway.example/", "m", self.KEY, "", self.NONCE, [])
-        assert isinstance(err.value.__cause__, NetworkError)
-        with pytest.raises(ConfigurationError, match="nonce must be 32 bytes"):
-            fetch_replica("https://gateway.example/", "m", self.KEY, "", self.NONCE[:8], [])
 
     @pytest.mark.parametrize("model", ["", " ", "\t"], ids=["empty", "a space", "a tab"])
     @pytest.mark.asyncio
@@ -2099,8 +2227,8 @@ class TestFetchReplica:
         answer = {SEAL_HEADER: self.LABEL, PROJECT_HEADER: "tinfoil-inference/m"}
         recorder = Recorder(lambda _: response(200, b"document", answer))
         monkeypatch.setattr(_fetch, "_ASYNC_TRANSPORT", recorder.async_transport)
-        label, entry, document = await fetch_replica_async(
-            "https://gateway.example/mount", "m", self.KEY, "prefix", self.NONCE, ["a"]
+        label, entry, document = selected(
+            await fetch_replica_async("https://gateway.example/mount", "m", self.KEY, "prefix", self.NONCE, ["a"])
         )
         asked = recorder.requests[-1]
         root = "https://gateway.example/mount/replica-attestation?nonce=" + self.NONCE.hex()
@@ -2115,9 +2243,6 @@ class TestFetchReplica:
             CatalogEntry(project="tinfoil-inference/m", hosts=(self.LABEL,)),
             b"document",
         )
-        recorder.handler = lambda _: response(404)
-        with pytest.raises(ConfigurationError, match='model "m" is not served by the gateway'):
-            await fetch_replica_async("https://gateway.example/", "m", self.KEY, "", self.NONCE, [])
         recorder.handler = lambda _: response(200, b"document")
         with pytest.raises(NetworkError, match="named 0 replicas"):
             await fetch_replica_async("https://gateway.example/", "m", self.KEY, "", self.NONCE, [])
