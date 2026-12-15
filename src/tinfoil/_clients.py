@@ -641,11 +641,12 @@ class GatewayHTTPClient:
         sealed body may be sent again after a key rotation or a seal redirect; a multipart upload with an
         explicit ``X-Tinfoil-Model`` header is the exception and streams. A ``GET`` without a body whose path
         ends with ``/models`` is not sealed: it goes to the gateway as it is, and the gateway's answer is returned
-        unchanged. When the gateway refuses to select a replica for a request, with a status such as 404 for a
-        model that it does not serve or 503 for one without a healthy replica, its answer, which is not attested,
-        is the request's response: nothing is sealed, and no error is raised. A refusal that follows a replica's
-        failed verification does not replace it: the request fails with the verification error. A request that
-        names no model for the gateway to select a replica of is a ConfigurationError."""
+        unchanged. Without a ``catalog``, when the gateway refuses to select a replica for a request, with a
+        status such as 404 for a model that it does not serve or 503 for one without a healthy replica, its
+        answer, which is not attested, is the request's response: nothing is sealed, and no error is raised. The
+        refusal does not replace the failed verification of a replica that the gateway selected for the same
+        request before it: that request fails with the verification error. A request that names no model for
+        the gateway to select a replica of is a ConfigurationError."""
         return self._http_client
 
     @property
