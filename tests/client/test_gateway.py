@@ -1,11 +1,10 @@
-"""The gateway: the catalog, the pin policy, routing headers, the cache prefix and the cache salt spliced into the
-body, the bound on buffered uploads, seal redirects with their single replay and bound, replica selection and
-retention, the replicas that the gateway selects, and the request for the model list."""
+"""The gateway: the catalog, the pin policy, routing headers, the cache members spliced into the body and the cache
+hints, the bound on buffered uploads, seal redirects with their single replay and bound, the replica that is
+remembered for a request, the replicas that the gateway selects, and the request for the model list."""
 
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import hmac
 import json
@@ -25,14 +24,22 @@ import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from tests.client.helpers import Recorder, facts_of, fake_enclave, report_of, response, verification
+from tests.client.helpers import (
+    SPEC_MEMBERS,
+    SPEC_SECRET,
+    Recorder,
+    cache_members,
+    facts_of,
+    fake_enclave,
+    report_of,
+    response,
+    verification,
+)
 from tinfoil import _cachesecret, _ehbp, _fetch, _gateway
 from tinfoil._chain import ENCLAVE_URL_HEADER, replayable
 from tinfoil._errors import AttestationError, ConfigurationError, NetworkError, TinfoilError, network_error
 from tinfoil._gateway import (
-    CACHE_PREFIX_HEADER,
-    MAX_CALLER_REPLICAS,
-    MAX_CALLERS,
+    CACHE_HINTS_HEADER,
     MAX_CATALOG_BYTES,
     MAX_PICK_ATTEMPTS,
     MODEL_HEADER,
@@ -46,22 +53,15 @@ from tinfoil._gateway import (
     GatewayTransport,
     ModelPin,
     ReplicaTransport,
-    _Caller,
     _Policy,
     _Replica,
-    _Routes,
-    bearer_credential,
-    cache_identity,
-    cache_prefix,
-    cache_salt,
     fetch_catalog,
     fetch_replica,
     fetch_replica_async,
+    memory_key,
     multipart_model,
     parse_catalog,
-    prefix_input,
     prepare,
-    rank,
     replica_chain,
 )
 from tinfoil._keys import PeerLacksKeyError, key_rejection
@@ -73,29 +73,25 @@ from tinfoil.verifier import NONCE_SIZE, EndorsedArtifacts, Pin, Policy, Verific
 MODEL = "test-model"
 PINS = {MODEL: ModelPin(project="tinfoil-inference/test")}
 INITIAL = "initial.example"
-# The vector of the client specification. Its prompt_cache_key lets a prompt under the floor carry its prefix.
-SPEC_BODY = b'{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}]}'
-SPEC_SALT = "DpKycpNLBpMrAyjpNCVBx66rSpZVwsZJPz5Ty66bBy8"
-SPEC_PREFIX = "bb740d0959bbedefd64313c549e35475238b35a15920b0e05745a5e7a1895ec0"
-SPEC_SECRET = "test-secret"
-SPEC_AUTHORIZATION = "Bearer test-api-key"
-# The client specification's access tokens of the subject test-api-key: one of the type at+jwt, and one of the type
-# application/AT+JWT with other claims and another signature. Then its token of the type JWT, which is no access
-# token, and the salt of that token.
-SPEC_ACCESS_TOKEN = "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkiLCJleHAiOjF9.c2lnbmF0dXJl"
-SPEC_RENEWED_ACCESS_TOKEN = (
-    "eyJhbGciOiJFUzI1NiIsInR5cCI6ImFwcGxpY2F0aW9uL0FUK0pXVCJ9."
-    "eyJleHAiOjIsInN1YiI6InRlc3QtYXBpLWtleSJ9.YW5vdGhlciBzaWduYXR1cmU"
+# The vector of the client specification: a body with every field that the cache hints cover, and its tokens under
+# SPEC_SECRET, for the partition, the prompt_cache_key, the tools, the system message, and the first user message
+# within its budget and whole.
+SPEC_BODY = (
+    b'{"model":"test-model","prompt_cache_key":"spec","tools":[{"strict":true,"name":"f","n":1.5}],'
+    b'"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hello"}]}'
 )
-SPEC_JWT = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkifQ.c2lnbmF0dXJl"
-SPEC_JWT_SALT = "wS6mF4GzU9UiBmthT1fFGDhL0PAgBaPW2pGIs1BID9k"
+SPEC_TOKENS = {
+    "p": "2887dac03c29918ecc3f73d87cbdcb32",
+    "k": "51bdb59471bd66de059ebb31078d37a3",
+    "t": "6d8e0eab54c5877e6fddf427d0ad6bc0",
+    "s": "f182391294f72c108830a4841b5eecc1",
+    "u": "547ca5cd239b55d21b629ae556826be4",
+    "c": "36a2a06026fdd9f98935dbc585c5c944",
+}
+SPEC_AUTHORIZATION = "Bearer test-api-key"
 CHAT_PATH = "/v1/chat/completions"
-# The client specification's bounds of a cache prefix: the window that the covered fields share, and the prompt
-# size from which a request without a prompt_cache_key has a prefix.
-PREFIX_WINDOW_BYTES = 1024
-MIN_PREFIX_PROMPT_BYTES = 4096
-LONG = "x" * MIN_PREFIX_PROMPT_BYTES
-"""A prompt at the floor, so that a request that carries it has a cache prefix."""
+HINT_FIELD_BYTES = 1024
+"""The client specification's budget of a field that the cache hints cover."""
 
 Connect = Callable[[str], httpx.BaseTransport]
 
@@ -182,48 +178,34 @@ def lp(content: bytes | str) -> bytes:
     return len(raw).to_bytes(4, "big") + raw
 
 
-def prefix_input_of(text: str, path: str = CHAT_PATH) -> bytes | None:
-    """The bytes that the cache prefix of a request with the body ``text`` to ``path`` is the HMAC of."""
-    members = _cachesecret.scan_object(text)
-    assert members is not None
-    return prefix_input(path, {member.key: member for member in members}, text)
+def spec_hints(members: str, size: int, **other: str) -> str:
+    """The cache hints of a body of ``size`` bytes with the members that ``members`` names by their letters, each
+    with its token of the specification's vector unless ``other`` gives another."""
+    tokens = {**SPEC_TOKENS, **other}
+    return "v=1; " + "; ".join(f"{name}={tokens[name]}" for name in members) + f"; n={size}"
 
 
-def cache_scope(
-    path: str, body: str, *, secret: str = SPEC_SECRET, authorization: str = SPEC_AUTHORIZATION
-) -> tuple[str, str]:
-    """The cache salt, and the cache prefix or "" without one, of a request with ``body`` to ``path``."""
+def shaped(
+    path: str, body: str | bytes, *, secret: str = SPEC_SECRET, authorization: str = SPEC_AUTHORIZATION
+) -> tuple[dict[str, object], str]:
+    """The body that a gateway client sends for a POST of ``body`` to ``path``, decoded, and its cache hints."""
     headers = httpx.Headers({"Content-Type": "application/json", "Authorization": authorization})
-    prepared = prepare("POST", path, headers, body.encode(), secret)
+    prepared = prepare("POST", path, headers, body.encode() if isinstance(body, str) else body, secret)
     assert prepared.body is not None
-    return json.loads(prepared.body)["cache_salt"], prepared.headers.get(CACHE_PREFIX_HEADER, "")
+    return json.loads(prepared.body), prepared.headers[CACHE_HINTS_HEADER]
 
 
-def prefix_of(path: str, body: str) -> str:
-    return cache_scope(path, body)[1]
+def hints_of(path: str, body: str | bytes, *, secret: str = SPEC_SECRET) -> dict[str, str]:
+    """The members of the cache hints of a POST of ``body`` to ``path``, by their names and in their order."""
+    return dict(member.split("=", 1) for member in shaped(path, body, secret=secret)[1].split("; "))
 
 
-def unpadded_base64url(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
-
-
-ACCESS_TOKEN_HEADER = b'{"typ":"at+jwt"}'
-SUBJECT_CLAIMS = b'{"sub":"test-api-key"}'
-SIGNATURE = unpadded_base64url(b"signature")
-
-
-def token(header: bytes = ACCESS_TOKEN_HEADER, claims: bytes = SUBJECT_CLAIMS, signature: str = SIGNATURE) -> str:
-    """A token of ``header`` and ``claims`` in unpadded base64url, and of ``signature`` as it is. By default an
-    access token of the subject ``test-api-key``."""
-    return f"{unpadded_base64url(header)}.{unpadded_base64url(claims)}.{signature}"
-
-
-def salt_under(identity: str) -> str:
-    """The cache salt of ``SPEC_SECRET`` under ``identity``, derived without the client."""
-    key = HKDF(
-        algorithm=hashes.SHA256(), length=32, salt=identity.encode(), info=b"tinfoil/client-cache-salt/v2"
-    ).derive(SPEC_SECRET.encode())
-    return unpadded_base64url(key)
+def hint(name: str, keyed: bytes, secret: str = SPEC_SECRET) -> str:
+    """The token ``name`` of the input ``keyed`` under ``secret``, derived here without the client."""
+    key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"tinfoil/client-cache-hints/v1").derive(
+        secret.encode()
+    )
+    return hmac.new(key, name.encode() + b"\x00" + keyed, hashlib.sha256).digest()[:16].hex()
 
 
 class TestCatalog:
@@ -444,44 +426,33 @@ class TestPolicy:
 
 
 class TestRouting:
-    def test_spec_vector(self) -> None:
-        assert cache_salt("test-secret", "test-api-key") == SPEC_SALT
-        keyed = b"\x00\x00\x00\x04spec" + b"\x00\x00\x00\x00" * 2 + b"\x00\x00\x00\x09\x00\x00\x00\x05hello"
-        assert prefix_input_of(SPEC_BODY.decode()) == keyed
-        assert cache_prefix("test-secret", "test-api-key", keyed) == SPEC_PREFIX
-
-    @pytest.mark.parametrize("authorization", ["Bearer test-api-key", "bearer test-api-key", " BEARER  test-api-key "])
-    def test_bearer_credential(self, authorization: str) -> None:
-        assert bearer_credential(authorization) == "test-api-key"
-
-    @pytest.mark.parametrize("authorization", ["Basic test-api-key", "Bearertest-api-key", "Bearer", ""])
-    def test_other_schemes_carry_no_credential(self, authorization: str) -> None:
-        assert bearer_credential(authorization) == ""
-
-    def test_prepare_sets_routing_headers_and_the_salt(self) -> None:
+    def test_prepare_sets_routing_headers_and_the_cache_members(self) -> None:
         for content_type in ("application/json", "application/json; charset=utf-8"):
             headers = httpx.Headers({"Content-Type": content_type, "Authorization": "Bearer test-api-key"})
-            prepared = prepare("POST", "/v1/chat/completions", headers, SPEC_BODY, "test-secret")
+            prepared = prepare("POST", CHAT_PATH, headers, SPEC_BODY, SPEC_SECRET)
             assert prepared.headers[MODEL_HEADER] == MODEL
-            assert prepared.headers[CACHE_PREFIX_HEADER] == SPEC_PREFIX
+            assert prepared.headers[CACHE_HINTS_HEADER] == spec_hints("pktsuc", len(SPEC_BODY))
             assert prepared.body is not None
-            fields = json.loads(prepared.body)
-            assert "user_cache_secret" not in fields
-            assert fields["cache_salt"] == SPEC_SALT
-            assert fields["messages"] == [{"role": "user", "content": "hello"}]
-            assert "Authorization" not in prepared.headers or prepared.headers["Authorization"] == "Bearer test-api-key"
+            assert json.loads(prepared.body) == {**json.loads(SPEC_BODY), **SPEC_MEMBERS}
+            assert prepared.headers["Authorization"] == "Bearer test-api-key"
+            for sent in (prepared.body.decode(), *prepared.headers.values()):
+                assert SPEC_SECRET not in sent, "the root secret never leaves the client"
+            for value in SPEC_MEMBERS.values():
+                assert value not in "".join(prepared.headers.values()), "no header carries an injected value"
 
     def test_prepare_preserves_number_tokens_and_caller_values(self) -> None:
         body = b'{"model":"m","seed":9007199254740993,"messages":[],"cache_salt":"old"}'
         headers = httpx.Headers(
-            {"Content-Type": "application/json", MODEL_HEADER: "caller", CACHE_PREFIX_HEADER: "caller"}
+            {"Content-Type": "application/json", MODEL_HEADER: "caller", CACHE_HINTS_HEADER: "caller"}
         )
-        prepared = prepare("POST", "/v1/chat/completions", headers, body, "s")
+        prepared = prepare("POST", CHAT_PATH, headers, body, SPEC_SECRET)
         assert prepared.headers[MODEL_HEADER] == "caller", "a caller-set model header is kept"
-        assert CACHE_PREFIX_HEADER not in prepared.headers, "the request is not keyed: the derived prefix is absent"
+        assert prepared.headers[CACHE_HINTS_HEADER] == spec_hints("p", len(body)), (
+            "the caller's hints are replaced by the derived ones on a request that the client injects into"
+        )
         assert prepared.body is not None
         assert b'"seed":9007199254740993' in prepared.body
-        assert json.loads(prepared.body)["cache_salt"] == cache_salt("s", "")
+        assert json.loads(prepared.body)["cache_salt"] == SPEC_MEMBERS["cache_salt"]
         assert prepared.body.count(b"cache_salt") == 1
 
     @pytest.mark.parametrize(
@@ -489,61 +460,93 @@ class TestRouting:
         [
             (
                 b'{ "messages" : [ {"role":"user","content":"hello"} ],\n\t"seed":9007199254740993 ,"model":"m",'
-                b'"user_cache_secret":"s"}',
+                b'"user_cache_secret":""}',
                 b'{ "messages" : [ {"role":"user","content":"hello"} ],\n\t"seed":9007199254740993 ,"model":"m",'
-                b'"cache_salt":%s}',
+                b'"user_cache_secret":%(secret)s,"cache_salt":%(salt)s}',
             ),
             (
-                b'{"user_cache_secret":"s" , "model":"m","cache_salt" : "old","n":1.50}',
-                b'{"model":"m","cache_salt" : %s,"n":1.50}',
+                b'{"user_cache_secret":7 , "model":"m","cache_salt" : "old","n":1.50}',
+                b'{"user_cache_secret":%(secret)s , "model":"m","cache_salt" : %(salt)s,"n":1.50}',
             ),
-            (b'{ "user_cache_secret" : "s" }', b'{  "cache_salt":%s}'),
-            (b'{"a":1,"user_cache_secret":"s","cache_salt":"old"}', b'{"a":1,"cache_salt":%s}'),
-            (b'{"a":1, "user_cache_secret":"s"}', b'{"a":1,"cache_salt":%s}'),
-            (b'{"cache_salt":"old","user_cache_secret":"s","z":[ ]}', b'{"cache_salt":%s,"z":[ ]}'),
-            (b'{"model":"m","n":1e3}', b'{"model":"m","n":1e3,"cache_salt":%s}'),
+            (b'{ "user_cache_secret" : null }', b'{ "user_cache_secret" : %(secret)s ,"cache_salt":%(salt)s}'),
+            (b'{"cache_salt":"old","z":[ ]}', b'{"cache_salt":%(salt)s,"z":[ ],"user_cache_secret":%(secret)s}'),
+            (b'{"model":"m","n":1e3}', b'{"model":"m","n":1e3,"user_cache_secret":%(secret)s,"cache_salt":%(salt)s}'),
+            (b"{}", b'{"user_cache_secret":%(secret)s,"cache_salt":%(salt)s}'),
         ],
         ids=[
             "odd whitespace and a large integer",
-            "secret first and a salt to replace",
+            "both members to replace",
             "the secret alone",
-            "secret then salt at the end",
-            "secret last after whitespace",
-            "salt then secret",
-            "no secret member",
+            "the salt alone",
+            "neither member",
+            "an empty object",
         ],
     )
-    def test_prepare_splices_only_the_secret_members(self, body: bytes, want: bytes) -> None:
+    def test_prepare_splices_only_the_cache_members(self, body: bytes, want: bytes) -> None:
         """Everything the caller sent other than the two members stays byte for byte: whitespace, key order and
         number spellings included."""
         headers = httpx.Headers({"Content-Type": "application/json", "Authorization": "Bearer test-api-key"})
-        prepared = prepare("POST", "/v1/chat/completions", headers, body, "s")
-        salt = json.dumps(cache_salt("s", "test-api-key")).encode()
-        assert prepared.body == want.replace(b"%s", salt)
-        assert json.loads(prepared.body)["cache_salt"] == cache_salt("s", "test-api-key")
+        prepared = prepare("POST", CHAT_PATH, headers, body, SPEC_SECRET)
+        members = {name: json.dumps(value).encode() for name, value in SPEC_MEMBERS.items()}
+        assert prepared.body == want % {b"secret": members["user_cache_secret"], b"salt": members["cache_salt"]}
 
-    def test_prepare_without_a_secret_keeps_the_callers_prefix(self) -> None:
-        headers = httpx.Headers({"Content-Type": "application/json", CACHE_PREFIX_HEADER: "caller"})
-        prepared = prepare("POST", "/v1/chat/completions", headers, b'{"model":"m","messages":[]}', "")
-        assert prepared.headers[CACHE_PREFIX_HEADER] == "caller"
+    def test_prepare_without_a_secret_keeps_the_callers_hints(self) -> None:
+        headers = httpx.Headers({"Content-Type": "application/json", CACHE_HINTS_HEADER: "caller"})
+        prepared = prepare("POST", CHAT_PATH, headers, b'{"model":"m","messages":[]}', "")
+        assert prepared.headers[CACHE_HINTS_HEADER] == "caller"
         assert prepared.headers[MODEL_HEADER] == "m"
         assert prepared.body == b'{"model":"m","messages":[]}'
+        embeddings = prepare("POST", "/v1/embeddings", headers, b'{"model":"m","input":"x"}', SPEC_SECRET)
+        assert embeddings.headers[CACHE_HINTS_HEADER] == "caller", (
+            "as on any request that the client does not inject into"
+        )
 
     def test_prepare_per_request_secret_wins(self) -> None:
-        headers = httpx.Headers({"Content-Type": "application/json", "Authorization": "Bearer test-api-key"})
-        prepared = prepare(
-            "POST", "/v1/chat/completions", headers, b'{"model":"m","user_cache_secret":"end-user"}', "client"
+        """The body's own secret is the root secret of its request: the specification's values for
+        ``caller-secret`` under the client-level secret ``test-secret``."""
+        body = (
+            b'{"model":"test-model","user_cache_secret":"caller-secret","messages":[{"role":"user","content":"hello"}]}'
         )
+        prepared = prepare("POST", CHAT_PATH, httpx.Headers({"Content-Type": "application/json"}), body, SPEC_SECRET)
         assert prepared.body is not None
-        assert json.loads(prepared.body)["cache_salt"] == cache_salt("end-user", "test-api-key")
-        other = prepare("POST", "/v1/chat/completions", headers, b'{"model":"m"}', "client")
-        assert other.body is not None
-        assert json.loads(other.body)["cache_salt"] == cache_salt("client", "test-api-key")
+        sent = json.loads(prepared.body)
+        assert (sent["user_cache_secret"], sent["cache_salt"]) == (
+            "Jibuw_wNvK28zqAh_9574GMrWImuWxyQlLYeDjiM8io",
+            "_hQA1NEVjP6qj5RKjRbMnGLFgtOrjrPfz7_F41FzHZA",
+        )
+        assert prepared.headers[CACHE_HINTS_HEADER] == (
+            "v=1; p=96f672e71f7fa02128d81fabc7801905; u=cf5c904624e953db49539030eef33813; "
+            "c=7be92938aa5fc77e498ab3c437baeb4d; n=105"
+        ), "the hints are keyed on the body's secret, and the size is that of the body as the caller gave it"
+        assert b"caller-secret" not in prepared.body
+        for given in (b'""', b"7", b"null"):
+            other = prepare(
+                "POST",
+                CHAT_PATH,
+                httpx.Headers({"Content-Type": "application/json"}),
+                body.replace(b'"caller-secret"', given),
+                SPEC_SECRET,
+            )
+            assert other.body is not None
+            assert json.loads(other.body) == {**json.loads(body), **SPEC_MEMBERS}, (
+                "a value that is no secret is replaced under the client-level secret"
+            )
+            assert other.headers[CACHE_HINTS_HEADER].startswith(spec_hints("puc", 0).removesuffix("0"))
+
+    @pytest.mark.parametrize("authorization", ["Bearer test-api-key", "Bearer " + "a.b.c", "Basic dGVzdA==", ""])
+    def test_no_credential_enters_a_derivation(self, authorization: str) -> None:
+        headers = httpx.Headers({"Content-Type": "application/json"})
+        if authorization:
+            headers["Authorization"] = authorization
+        prepared = prepare("POST", CHAT_PATH, headers, SPEC_BODY, SPEC_SECRET)
+        assert prepared.body is not None
+        assert json.loads(prepared.body) == {**json.loads(SPEC_BODY), **SPEC_MEMBERS}
+        assert prepared.headers[CACHE_HINTS_HEADER] == spec_hints("pktsuc", len(SPEC_BODY))
 
     @pytest.mark.parametrize(
         ("path", "body", "want_model", "want_body_unchanged"),
         [
-            ("/v1/embeddings", b'{"model":"m","input":"x"}', "m", True),
+            ("/v1/embeddings", b'{"model":"m","input":"x","user_cache_secret":"caller-secret"}', "m", True),
             ("/v1/chat/completions", b"[1]", None, True),
             ("/v1/chat/completions", b"not json", None, True),
             ("/v1/chat/completions", b'{"model":1}', None, False),
@@ -558,7 +561,7 @@ class TestRouting:
         assert prepared.headers.get(MODEL_HEADER) == want_model
         if want_body_unchanged:
             assert prepared.body == body
-            assert CACHE_PREFIX_HEADER not in prepared.headers
+            assert CACHE_HINTS_HEADER not in prepared.headers
 
     def test_prepare_leaves_other_requests_alone(self) -> None:
         headers = httpx.Headers({"Content-Type": "text/plain"})
@@ -588,103 +591,6 @@ class TestRouting:
                 "s",
             )
 
-    def test_rank(self) -> None:
-        hosts = ("a.example", "b.example", "c.example")
-        ordered = rank(hosts, SPEC_PREFIX, "")
-        assert sorted(ordered) == sorted(hosts)
-        assert rank(hosts, SPEC_PREFIX, "") == ordered, "the rendezvous order is fixed for a prefix"
-        assert rank(hosts, SPEC_PREFIX, ordered[2]) == [ordered[2], ordered[0], ordered[1]]
-        assert rank(hosts, SPEC_PREFIX, "other.example") == ordered
-        assert sorted(rank(hosts, "", "")) == sorted(hosts)
-
-
-class TestCacheIdentity:
-    """The cache salt and the cache prefix are keyed on the subject of an access token, and on any other credential
-    itself."""
-
-    @staticmethod
-    def scope(credential: str) -> tuple[str, str]:
-        return cache_scope(CHAT_PATH, SPEC_BODY.decode(), authorization="Bearer " + credential)
-
-    @pytest.mark.parametrize(
-        "credential",
-        [SPEC_ACCESS_TOKEN, SPEC_RENEWED_ACCESS_TOKEN],
-        ids=["at+jwt", "application/AT+JWT with other claims and another signature"],
-    )
-    def test_access_token_is_keyed_on_its_subject(self, credential: str) -> None:
-        assert cache_identity(credential) == "test-api-key"
-        assert self.scope(credential) == (SPEC_SALT, SPEC_PREFIX)
-
-    def test_each_subject_has_its_own_salt_and_prefix(self) -> None:
-        salt, prefix = self.scope(token(claims=b'{"sub":"another-subject"}'))
-        assert salt == salt_under("another-subject")
-        assert prefix not in ("", SPEC_PREFIX)
-
-    def test_token_of_another_type_is_keyed_on_itself(self) -> None:
-        salt, prefix = self.scope(SPEC_JWT)
-        assert salt == SPEC_JWT_SALT
-        assert prefix not in ("", SPEC_PREFIX)
-
-    @pytest.mark.parametrize(
-        "credential",
-        [
-            f"{unpadded_base64url(ACCESS_TOKEN_HEADER)}.{unpadded_base64url(SUBJECT_CLAIMS)}",
-            token() + "." + SIGNATURE,
-            token(signature=""),
-            token(signature="c2ln+/"),
-            token(signature="c2lnbg=="),
-            token(signature="c"),
-            f".{unpadded_base64url(SUBJECT_CLAIMS)}.{SIGNATURE}",
-            f"{base64.urlsafe_b64encode(ACCESS_TOKEN_HEADER).decode()}.{unpadded_base64url(SUBJECT_CLAIMS)}.{SIGNATURE}",
-            token(header=b"not json"),
-            token(header=b'{"typ":"at+jwt","n":NaN}'),
-            token(header=b'["at+jwt"]'),
-            token(header=b'{"alg":"ES256"}'),
-            token(header=b'{"typ":["at+jwt"]}'),
-            token(header=b'{"typ":"application/application/at+jwt"}'),
-            f"{unpadded_base64url(ACCESS_TOKEN_HEADER)}..{SIGNATURE}",
-            token(claims=b"not json"),
-            token(claims=b'"test-api-key"'),
-            token(claims=b'{"exp":1}'),
-            token(claims=b'{"sub":""}'),
-            token(claims=b'{"sub":["test-api-key"]}'),
-        ],
-        ids=[
-            "two parts",
-            "four parts",
-            "an empty signature",
-            "a signature in the standard alphabet",
-            "a padded signature",
-            "a signature of an impossible length",
-            "an empty header",
-            "a padded header",
-            "a header that is not JSON",
-            "a header with a number that is not JSON",
-            "a header that is not an object",
-            "a header without a type",
-            "a type that is not a string",
-            "a type with the prefix twice",
-            "empty claims",
-            "claims that are not JSON",
-            "claims that are not an object",
-            "no subject",
-            "an empty subject",
-            "a subject that is not a string",
-        ],
-    )
-    def test_credential_that_is_no_access_token_is_keyed_on_itself(self, credential: str) -> None:
-        assert cache_identity(credential) == credential
-        salt, prefix = self.scope(credential)
-        assert salt == salt_under(credential)
-        assert salt != SPEC_SALT
-        assert prefix not in ("", SPEC_PREFIX)
-
-    def test_subject_that_utf8_cannot_encode(self) -> None:
-        """A subject that JSON spells with a lone surrogate is keyed with the replacement character in its place."""
-        salt, prefix = self.scope(token(claims=b'{"sub":"a\\ud800"}'))
-        assert salt == salt_under("a\ufffd")
-        assert prefix not in ("", SPEC_PREFIX)
-
 
 def chat(tools: str, system: str, user: str, rest: str = "") -> str:
     """A chat completions body with ``tools``, a system message, a first user message and ``rest``, further
@@ -696,226 +602,226 @@ def chat(tools: str, system: str, user: str, rest: str = "") -> str:
 
 
 TOOL = '[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]'
+USER = '{"model":"test-model","messages":[{"role":"user","content":"hello"}]}'
+"""A body whose only covered field is the first user message of the specification's vector."""
+RESPONSES_PATH = "/v1/responses"
+COMPLETIONS_PATH = "/v1/completions"
+
+# The shared vectors of the client specification, by the name of their fixture: the path, the body and the cache
+# hints under SPEC_SECRET.
+VECTORS: dict[str, tuple[str, str, str]] = {
+    "all-tokens": (CHAT_PATH, SPEC_BODY.decode(), spec_hints("pktsuc", 174)),
+    "first-message-past-budget": (
+        CHAT_PATH,
+        '{"model":"test-model","messages":[{"role":"user","content":"' + "word " * 400 + '"}]}',
+        spec_hints("puc", 2064, u="5e9ba26abd879cd7f132ab411c54cb89", c="b2ba624e9fd5a2fa25182d000a0c3017"),
+    ),
+    "partition-only": (CHAT_PATH, '{"model":"test-model","messages":[]}', spec_hints("p", 36)),
+    "prompt-cache-key-only": (
+        CHAT_PATH,
+        '{"model":"test-model","prompt_cache_key":"spec","messages":[]}',
+        spec_hints("pk", 62),
+    ),
+    "tools-only": (
+        CHAT_PATH,
+        '{"model":"test-model","tools":[{"type":"function","function":{"name":"lookup","description":'
+        '"Look a word up.","parameters":{"type":"object","properties":{}}}}],"messages":[]}',
+        spec_hints("pt", 174, t="9dbdca2a980b22d40987b4c1ffdb2d68"),
+    ),
+    "system-only": (
+        CHAT_PATH,
+        '{"model":"test-model","messages":[{"role":"system","content":"sys"}]}',
+        spec_hints("ps", 69),
+    ),
+    "first-message-only": (CHAT_PATH, USER, spec_hints("puc", 69)),
+    "no-tools": (
+        CHAT_PATH,
+        '{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"system","content":"sys"},'
+        '{"role":"user","content":"hello"}]}',
+        spec_hints("pksuc", 129),
+    ),
+    "fields-that-flatten-to-nothing": (
+        CHAT_PATH,
+        '{"model":"test-model","prompt_cache_key":"","tools":[],"messages":[{"role":"system","content":null},'
+        '{"role":"user","content":"hello"}]}',
+        spec_hints("puc", 135),
+    ),
+    "cache-key-not-a-string": (
+        CHAT_PATH,
+        '{"model":"test-model","prompt_cache_key":7,"messages":[{"role":"user","content":"hello"}]}',
+        spec_hints("puc", 90),
+    ),
+    "empty-system-string": (
+        CHAT_PATH,
+        '{"model":"test-model","messages":[{"role":"system","content":""},{"role":"user","content":"hello"}]}',
+        spec_hints("psuc", 100, s="8668325156c9250d544536b60537cfb3"),
+    ),
+    "system-past-budget": (
+        CHAT_PATH,
+        '{"model":"test-model","messages":[{"role":"system","content":"'
+        + "rule " * 600
+        + '"},{"role":"user","content":"hello"}]}',
+        spec_hints("psuc", 3100, s="33ff153203ddce91f30f3e4de6910541"),
+    ),
+    "budget-ends-after-a-frame": (
+        COMPLETIONS_PATH,
+        '{"model":"test-model","prompt":["' + "a" * 1016 + '","b"]}',
+        spec_hints("puc", 1056, u="c1584d2666d23298235f9e262f1399b3", c="c79ae848df2f9ea950ece52276a18bf5"),
+    ),
+    "budget-cuts-a-second-frame": (
+        COMPLETIONS_PATH,
+        '{"model":"test-model","prompt":["' + "a" * 1015 + '","bc"]}',
+        spec_hints("puc", 1056, u="01fa846d8884961fdae4000b3b8b2815", c="4afa785becc22f61344180f395279c89"),
+    ),
+    "cut-inside-a-character": (
+        CHAT_PATH,
+        '{"model":"test-model","messages":[{"role":"user","content":"' + "a" * 1019 + '\u00e9z"}]}',
+        spec_hints("puc", 1086, u="1c2dbb47c96c6e50f35e5bfe6d8271df", c="9bf179f426972a780936ed6acb634e18"),
+    ),
+    "content-parts": (
+        CHAT_PATH,
+        '{"model":"test-model","messages":[{"role":"user","content":[{"type":"text","text":"hello"},'
+        '{"type":"text","text":"world"}]}]}',
+        spec_hints("puc", 125, u="04d4348f2e5f386576e3949cadb5ddde", c="a50aa66363ed4b64163da53babd9827e"),
+    ),
+    "numbers-as-written": (
+        CHAT_PATH,
+        '{"model":"test-model","tools":[{"name":"f","ratio":1.50e0,"seed":12345678901234567890}],'
+        '"messages":[{"role":"user","content":"hello"}]}',
+        spec_hints("ptuc", 135, t="f3e9c604443eeb9fe69f5ac32b0df0dd"),
+    ),
+    "developer-role": (
+        CHAT_PATH,
+        '{"model":"test-model","messages":[{"role":"developer","content":"sys"},{"role":"user","content":"hello"}]}',
+        spec_hints("psuc", 106),
+    ),
+    "later-turn": (
+        CHAT_PATH,
+        '{"temperature":0.2,"model":"another-model","prompt_cache_key":"spec","tools":[{"name":"f","n":1.5,'
+        '"strict":true}],"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hello"},'
+        '{"role":"assistant","content":"hi"},{"role":"user","content":"and then?"}]}',
+        spec_hints("pktsuc", 269),
+    ),
+    "path-prefix": ("/proxy/chat/completions", USER, spec_hints("puc", 69)),
+    "responses-instructions": (
+        RESPONSES_PATH,
+        '{"model":"test-model","instructions":"sys","input":[{"role":"developer","content":"other"},'
+        '{"role":"user","content":"hello"}]}',
+        spec_hints("psuc", 126),
+    ),
+    "responses-developer-item": (
+        RESPONSES_PATH,
+        '{"model":"test-model","input":[{"role":"developer","content":"sys"},{"role":"user","content":"hello"}]}',
+        spec_hints("psuc", 103),
+    ),
+    "responses-system-item": (
+        RESPONSES_PATH,
+        '{"model":"test-model","instructions":null,"input":[{"role":"user","content":"hello"},'
+        '{"role":"system","content":"sys"},{"role":"developer","content":"other"}]}',
+        spec_hints("psuc", 159),
+    ),
+    "responses-string-input": (RESPONSES_PATH, '{"model":"test-model","input":"hello"}', spec_hints("puc", 38)),
+    "completions": (COMPLETIONS_PATH, '{"model":"test-model","prompt":"hello"}', spec_hints("puc", 39)),
+    "body-cache-salt": (
+        CHAT_PATH,
+        '{"model":"test-model","cache_salt":"caller-salt","messages":[{"role":"user","content":"hello"}]}',
+        spec_hints("puc", 96),
+    ),
+}
 
 
-class TestCachePrefix:
-    """A prefix covers the ``prompt_cache_key``, the tools, the system message and the first user message, as the
-    model router's routing key does."""
+class TestCacheHints:
+    """The cache hints hold a token for the cache partition and one for each field that makes requests share a
+    prompt prefix, each field within a budget of its own, and the size of the body."""
 
-    def test_input_vectors(self) -> None:
-        keyed = prefix_input_of(SPEC_BODY.decode())
-        assert keyed == lp("spec") + lp("") + lp("") + lp(lp("hello"))
-        assert keyed is not None
-        assert len(keyed) == 29
+    @pytest.mark.parametrize("vector", VECTORS)
+    def test_shared_vectors(self, vector: str) -> None:
+        path, body, hints = VECTORS[vector]
+        sent, header = shaped(path, body)
+        assert header == hints
+        assert sent == {**json.loads(body), **SPEC_MEMBERS}, "and every other member keeps its value"
+
+    def test_each_token_is_the_keyed_hash_of_its_input(self) -> None:
+        tokens = hints_of(CHAT_PATH, SPEC_BODY)
         tools = lp("n") + lp("1.5") + lp("name") + lp("f") + lp("strict") + lp("true")
-        assert len(tools) == 43
-        assert prefix_input_of(
-            '{"prompt_cache_key":"k","tools":[{"strict":true,"name":"f","n":1.5}],'
-            '"messages":[{"role":"system","content":"sys"}]}'
-        ) == lp("k") + lp(tools) + lp(lp("sys")) + lp(""), "object members go by name, each name and scalar framed"
-        numbers = prefix_input_of('{"prompt_cache_key":"k","tools":[{"n":1.50e0,"big":12345678901234567890}]}')
-        assert numbers is not None
-        assert lp("big") + lp("12345678901234567890") + lp("n") + lp("1.50e0") in numbers, (
-            "a number is its token in the body"
-        )
+        assert len(tools) == 43, "object members go by name, each name and scalar framed"
+        assert tokens == {
+            "v": "1",
+            "p": hint("p", b""),
+            "k": hint("k", b"spec"),
+            "t": hint("t", tools),
+            "s": hint("s", lp("sys")),
+            "u": hint("u", lp("hello")),
+            "c": hint("c", lp("hello")),
+            "n": str(len(SPEC_BODY)),
+        }
+        assert list(tokens) == list("vpktsucn"), "the members are in this order"
+        message = "word " * 400
+        long = hints_of(CHAT_PATH, VECTORS["first-message-past-budget"][1])
+        assert long["u"] == hint("u", lp(message[: HINT_FIELD_BYTES - 4])), "the frame ends at the budget"
+        assert long["c"] == hint("c", lp(message)), "and one token covers the whole message"
 
-    @pytest.mark.parametrize(
-        ("path", "body", "keyed"),
-        [
-            (
-                CHAT_PATH,
-                '{"model":"test-model","messages":[{"role":"user","content":"' + LONG + '"}]}',
-                lp("") + lp("") + lp("") + lp(lp("x" * (PREFIX_WINDOW_BYTES - 4))),
-            ),
-            (
-                "/v1/responses",
-                '{"model":"test-model","instructions":"be brief","input":"' + LONG + '"}',
-                lp("") + lp("") + lp(lp("be brief")) + lp(lp("x" * (PREFIX_WINDOW_BYTES - 16))),
-            ),
-            (
-                "/v1/completions",
-                '{"model":"test-model","prompt":["' + LONG + '","end"]}',
-                lp("") + lp("") + lp("") + lp(lp("x" * (PREFIX_WINDOW_BYTES - 4))),
-            ),
-        ],
-        ids=["chat", "responses", "completions"],
-    )
-    def test_header_is_the_hmac_of_the_input(self, path: str, body: str, keyed: bytes) -> None:
-        headers = httpx.Headers({"Content-Type": "application/json", "Authorization": SPEC_AUTHORIZATION})
-        prepared = prepare("POST", path, headers, body.encode(), SPEC_SECRET)
-        route_key = HKDF(
-            algorithm=hashes.SHA256(), length=32, salt=b"test-api-key", info=b"tinfoil/client-cache-route/v3"
-        ).derive(SPEC_SECRET.encode())
-        assert prepared.headers[CACHE_PREFIX_HEADER] == hmac.new(route_key, keyed, hashlib.sha256).hexdigest()
-        assert prepared.headers[MODEL_HEADER] == MODEL
-        assert prepared.body is not None
-        fields = json.loads(prepared.body)
-        assert fields["cache_salt"] == SPEC_SALT
-        assert "user_cache_secret" not in fields
-
-    def test_covers_what_the_router_keys_on(self) -> None:
-        body = chat(TOOL, "be brief", "first question " + LONG)
-        salt, base = cache_scope(CHAT_PATH, body)
-        assert base
+    def test_requests_that_share_a_prompt_prefix_share_their_tokens(self) -> None:
+        body = chat(TOOL, "be brief", "first question")
+        base = hints_of(CHAT_PATH, body)
         later = ',{"role":"assistant","content":"an answer"},{"role":"user","content":"a second question"}'
         reordered = '[{"function":{"parameters":{"type":"object"},"name":"lookup"},"type":"function"}]'
         same = {
-            "later turns of a conversation keep its prefix": chat(TOOL, "be brief", "first question " + LONG, later),
-            "the order of an object's members changes nothing": chat(reordered, "be brief", "first question " + LONG),
-            "either role names the system message": body.replace('"role":"system"', '"role":"developer"', 1),
-            "what is not prompt is not covered": body.replace(
-                '"model":"test-model"', '"model":"another-model","temperature":0.5', 1
-            ),
+            "later turns of a conversation": chat(TOOL, "be brief", "first question", later),
+            "the order of an object's members": chat(reordered, "be brief", "first question"),
+            "either role for the system message": body.replace('"role":"system"', '"role":"developer"', 1),
+            "what is not prompt": body.replace('"model":"test-model"', '"model":"another-model","temperature":0.5', 1),
         }
         for why, unchanged in same.items():
-            assert prefix_of(CHAT_PATH, unchanged) == base, why
-        keyed = '{"prompt_cache_key":"tenant-a",' + body[1:]
+            assert {**hints_of(CHAT_PATH, unchanged), "n": base["n"]} == base, why
         different = {
-            "another first user message": chat(TOOL, "be brief", "another question " + LONG),
-            "another system message": chat(TOOL, "be thorough", "first question " + LONG),
-            "other tools": chat('[{"type":"function","function":{"name":"search"}}]', "be brief", "first " + LONG),
-            "a prompt_cache_key": keyed,
+            "t": chat('[{"type":"function","function":{"name":"search"}}]', "be brief", "first question"),
+            "s": chat(TOOL, "be thorough", "first question"),
+            "uc": chat(TOOL, "be brief", "another question"),
+            "k": '{"prompt_cache_key":"tenant-a",' + body[1:],
         }
-        for change, changed in different.items():
-            assert prefix_of(CHAT_PATH, changed) not in ("", base), change
-        assert prefix_of(CHAT_PATH, keyed) != prefix_of(CHAT_PATH, keyed.replace("tenant-a", "tenant-b"))
+        for changed, other in different.items():
+            tokens = hints_of(CHAT_PATH, other)
+            assert {name for name in "pktsuc" if tokens.get(name) != base.get(name)} == set(changed), (
+                "a field changes its own tokens and no other"
+            )
         for scoped in (
-            cache_scope(CHAT_PATH, '{"user_cache_secret":"another-secret",' + body[1:]),
-            cache_scope(CHAT_PATH, body, authorization="Bearer another-api-key"),
+            hints_of(CHAT_PATH, '{"user_cache_secret":"another-secret",' + body[1:]),
+            hints_of(CHAT_PATH, body, secret="another-secret"),
         ):
-            assert scoped[0] != salt, "another secret or API key has its own salt"
-            assert scoped[1] not in ("", base), "and its own prefix"
+            assert not {name for name in "ptsuc" if scoped[name] == base[name]}, "another secret changes every token"
 
-    def test_the_fields_share_one_window(self) -> None:
-        """A system message that fills the window leaves the first user message out, so the conversations of one
-        application share a prefix."""
-        fills = "s" * PREFIX_WINDOW_BYTES
-        assert prefix_of(CHAT_PATH, chat("null", fills, "one question " + LONG)) == prefix_of(
-            CHAT_PATH, chat("null", fills, "another question " + LONG)
-        )
-        half = fills[: PREFIX_WINDOW_BYTES // 2]
-        assert prefix_of(CHAT_PATH, chat("null", half, "one question " + LONG)) != prefix_of(
-            CHAT_PATH, chat("null", half, "another question " + LONG)
-        )
-        assert prefix_of(CHAT_PATH, chat("null", "be brief", "same start " + LONG + " one end")) == prefix_of(
-            CHAT_PATH, chat("null", "be brief", "same start " + LONG + " another end")
-        ), "what lies past the window changes nothing"
-        keyed = prefix_input_of(chat("null", fills, "one question " + LONG))
-        assert keyed == lp("") + lp("") + lp(lp("s" * (PREFIX_WINDOW_BYTES - 4))) + lp("")
-
-    @pytest.mark.parametrize(
-        ("path", "body", "other"),
-        [
-            (
-                "/v1/responses",
-                '{"model":"test-model","instructions":"be brief","input":[{"role":"user","content":"first '
-                + LONG
-                + '"}]}',
-                '{"model":"test-model","instructions":"be brief","input":[{"role":"user","content":"other '
-                + LONG
-                + '"}]}',
-            ),
-            (
-                "/v1/responses",
-                '{"model":"test-model","input":"first ' + LONG + '"}',
-                '{"model":"test-model","input":"other ' + LONG + '"}',
-            ),
-            (
-                "/v1/completions",
-                '{"model":"test-model","prompt":"first ' + LONG + '"}',
-                '{"model":"test-model","prompt":"other ' + LONG + '"}',
-            ),
-        ],
-        ids=["responses: instructions and the first user input", "responses: a text input", "completions: the prompt"],
-    )
-    def test_each_endpoint(self, path: str, body: str, other: str) -> None:
-        assert prefix_of(path, body)
-        assert prefix_of(path, body) != prefix_of(path, other)
-        assert prefix_of(path, body) == prefix_of(path, '{"max_tokens":5,' + body[1:])
-
-    def test_responses_fields(self) -> None:
-        body = (
-            '{"prompt_cache_key":"k","instructions":"ins",'
-            '"input":[{"role":"assistant","content":"a"},7,{"role":"user","content":"u"}%s]}'
-        )
-        keyed = prefix_input_of(body % "", "/v1/responses")
-        assert keyed == lp("k") + lp("") + lp(lp("ins")) + lp(lp("u")), (
-            "instructions is the system field, and the first user item of input the user field"
-        )
-        later = ',{"role":"assistant","content":"answer"},{"role":"user","content":"again"}'
-        assert prefix_input_of(body % later, "/v1/responses") == keyed, "later input items keep the prefix"
-
-    @pytest.mark.parametrize(
-        ("path", "body", "counted"),
-        [
-            (
-                CHAT_PATH,
-                '{"model":"test-model","messages":[{"role":"system","content":"sys"},{"role":"user","content":"%s"}]}',
-                len("sys"),
-            ),
-            (
-                CHAT_PATH,
-                '{"model":"test-model","tools":[{"type":"function","function":{"name":"f"}}],'
-                '"messages":[{"role":"user","content":[{"type":"text","text":"%s"}]}]}',
-                len("function") + len("f") + len("text"),
-            ),
-            ("/v1/completions", '{"model":"test-model","prompt":["%s","end"]}', len("end")),
-            (
-                "/v1/responses",
-                '{"model":"test-model","instructions":"ins","input":[{"role":"user","content":"%s"}]}',
-                len("ins"),
-            ),
-            ("/mount/v1/responses", '{"model":"test-model","input":"%s"}', 0),
-        ],
-        ids=[
-            "chat",
-            "chat with tools and content parts",
-            "completions",
-            "responses",
-            "responses with a text input, under a mounted gateway",
-        ],
-    )
-    def test_needs_a_prompt_at_the_floor(self, path: str, body: str, counted: int) -> None:
-        """The floor applies to the router's measure of an endpoint's prompt: the string bytes of tools and of
-        every message's content. ``body`` measures ``counted`` bytes more than what fills it."""
-
-        def scope(text: str) -> str:
-            salt, prefix = cache_scope(path, text)
-            assert salt == SPEC_SALT, "the floor leaves the cache salt"
-            return prefix
-
-        under = body % ("x" * (MIN_PREFIX_PROMPT_BYTES - counted - 1))
-        assert scope(under) == "", "a prompt under the floor carries no prefix"
-        assert scope(body % ("x" * (MIN_PREFIX_PROMPT_BYTES - counted))), "a prompt at the floor carries one"
-        assert scope('{"prompt_cache_key":"key",' + under[1:]), "and so does a request with a prompt_cache_key"
-        assert scope('{"prompt_cache_key":"",' + under[1:]) == "", "unless the key is empty"
-
-    def test_other_members_are_not_part_of_the_prompt(self) -> None:
-        body = (
-            '{"model":"test-model","prompt":"' + LONG + '","input":"' + LONG + '",'
-            '"messages":[{"role":"user","content":"hello"}]}'
-        )
-        assert prefix_of(CHAT_PATH, body) == "", "members of another endpoint's request are not measured"
-        assert prefix_input_of('{"tools":"' + LONG + '","messages":[]}') == lp("") + lp(
-            lp("x" * (PREFIX_WINDOW_BYTES - 4))
-        ) + lp("") + lp(""), "tools alone can key a request"
-        assert prefix_input_of('{"messages":[{"role":"assistant","content":"' + LONG + '"}]}') is None, (
-            "a prompt at the floor without tools, a system message or a user message has no covered field"
-        )
+    def test_each_field_has_a_budget_of_its_own(self) -> None:
+        fills = "s" * (2 * HINT_FIELD_BYTES)
+        one = hints_of(CHAT_PATH, chat(TOOL, fills, "one question"))
+        another = hints_of(CHAT_PATH, chat(TOOL, fills, "another question"))
+        assert (one["t"], one["s"]) == (another["t"], another["s"])
+        assert one["u"] != another["u"], "a long system message takes nothing from the first user message"
+        assert one["s"] == hint("s", lp(fills[: HINT_FIELD_BYTES - 4]))
+        start = "same start " + "x" * HINT_FIELD_BYTES
+        one, another = (hints_of(CHAT_PATH, chat(TOOL, "sys", start + end)) for end in (" one end", " another end"))
+        assert one["u"] == another["u"], "what lies past the budget changes nothing"
+        assert one["c"] != another["c"], "except in the token of the whole message"
 
     def test_values_that_are_not_text(self) -> None:
-        assert prefix_input_of('{"prompt_cache_key":7,"messages":[{"role":"user","content":"hi"}]}') is None, (
-            "a prompt_cache_key that is not a string is no key"
-        )
-        keyed = prefix_input_of(
-            '{"prompt_cache_key":"k","messages":[{"role":"user","content":[null,true,false,{"b":2,"a":"\\ud800"}]}]}'
+        tokens = hints_of(
+            CHAT_PATH,
+            '{"prompt_cache_key":"k","messages":[7,{"role":"user","content":[null,true,false,{"b":2,"a":"\\ud800"}]}]}',
         )
         user = lp("true") + lp("false") + lp("a") + lp("\ufffd") + lp("b") + lp("2")
-        assert keyed == lp("k") + lp("") + lp("") + lp(user), "a lone surrogate is the replacement character"
+        assert tokens["u"] == hint("u", user), "a lone surrogate is the replacement character"
         nested = "[" * 2000 + '"deep"' + "]" * 2000
-        deep = prefix_input_of('{"prompt_cache_key":"k","tools":' + nested + "}")
-        assert deep is not None, "nesting deeper than the interpreter's call stack is not an error"
-        assert deep.startswith(lp("k"))
+        deep = hints_of(CHAT_PATH, '{"prompt_cache_key":"k","tools":' + nested + "}")
+        assert deep["k"] == hint("k", b"k"), "nesting deeper than the interpreter's call stack is not an error"
+
+    def test_a_request_that_is_not_scoped_has_no_hints(self) -> None:
+        embeddings = '{"model":"test-model","input":"hello","user_cache_secret":"caller-secret"}'
+        headers = httpx.Headers({"Content-Type": "application/json"})
+        prepared = prepare("POST", "/v1/embeddings", headers, embeddings.encode(), SPEC_SECRET)
+        assert (prepared.body, prepared.headers.get(CACHE_HINTS_HEADER)) == (embeddings.encode(), None)
+        assert prepared.headers[MODEL_HEADER] == MODEL, "an endpoint that is not eligible still names its model"
+        other = prepare("POST", CHAT_PATH, headers, b'["hello"]', SPEC_SECRET)
+        assert (other.body, dict(other.headers)) == (b'["hello"]', dict(headers)), "a body that is no object has none"
 
 
 class TestMultipart:
@@ -1103,14 +1009,14 @@ class TestSeal:
 
     def test_json_routing_preserves_the_injected_body_across_retries(self) -> None:
         bodies: list[bytes] = []
-        prefixes: list[str] = []
+        hints: list[str] = []
 
         def connect(host: str) -> httpx.BaseTransport:
             def handler(request: httpx.Request) -> httpx.Response:
                 bodies.append(request.read())
                 assert request.headers[MODEL_HEADER] == MODEL
                 assert request.headers[SEAL_HEADER] == host
-                prefixes.append(request.headers[CACHE_PREFIX_HEADER])
+                hints.append(request.headers[CACHE_HINTS_HEADER])
                 if host == INITIAL:
                     return seal_mismatch("next.example")
                 return response(204)
@@ -1127,22 +1033,19 @@ class TestSeal:
         assert seal.handle_request(request).status_code == 204
         assert len(bodies) == 2
         assert bodies[0] == bodies[1]
-        fields = json.loads(bodies[0])
-        assert "user_cache_secret" not in fields
-        assert fields["cache_salt"] == SPEC_SALT
-        assert prefixes == [SPEC_PREFIX, SPEC_PREFIX]
-        for name in (MODEL_HEADER, CACHE_PREFIX_HEADER, SEAL_HEADER):
+        assert json.loads(bodies[0]) == {**json.loads(SPEC_BODY), **SPEC_MEMBERS}
+        assert hints == [spec_hints("pktsuc", len(SPEC_BODY))] * 2
+        for name in (MODEL_HEADER, CACHE_HINTS_HEADER, SEAL_HEADER):
             assert name not in request.headers, "the caller's request is not mutated"
 
     def test_falls_over_to_a_replica_that_verifies(self) -> None:
         hosts = ("a.example", "b.example", "c.example")
-        order = rank(hosts, SPEC_PREFIX, "")
         verified: list[str] = []
         sent: list[str] = []
 
         def connect(host: str) -> httpx.BaseTransport:
             verified.append(host)
-            if host != order[2]:
+            if host != hosts[2]:
                 raise network_error("verification failed")
 
             def handler(request: httpx.Request) -> httpx.Response:
@@ -1159,8 +1062,14 @@ class TestSeal:
             content=SPEC_BODY,
         )
         assert seal.handle_request(request).status_code == 204
-        assert verified == order, "replicas are verified in rank order until one passes"
-        assert sent == [order[2]], "the request is sealed only to a replica that verified"
+        assert verified[-1] == hosts[2], "the entry's hosts are verified in turn until one passes"
+        assert sorted(set(verified)) == sorted(verified), "each of them once"
+        assert sent == [hosts[2]], "the request is sealed only to a replica that verified"
+        tried = list(verified)
+        assert seal.handle_request(request).status_code == 204
+        assert (verified, sent) == (tried, [hosts[2]] * 2), (
+            "which is then remembered for the request: no other host is tried again"
+        )
 
     def test_reseal_bound(self) -> None:
         hosts = ["a.example", "b.example"]
@@ -1212,16 +1121,16 @@ class TestSeal:
         assert resp.status_code == reply.status_code
         assert verified == [INITIAL], "no verification of the named host is attempted"
 
-    def test_cache_scope_per_request_and_bearer(self) -> None:
-        def scope(client_secret: str, authorization: str, body: bytes) -> tuple[str, str]:
-            fields: dict[str, object] = {}
-            prefix = ""
+    def test_cache_scope_per_request_and_never_per_credential(self) -> None:
+        def scope(client_secret: str, authorization: str, body: bytes) -> tuple[dict[str, str], str]:
+            fields: dict[str, str] = {}
+            hints = ""
 
             def connect(_: str) -> httpx.BaseTransport:
                 def handler(request: httpx.Request) -> httpx.Response:
-                    nonlocal prefix
+                    nonlocal hints
                     fields.update(json.loads(request.read()))
-                    prefix = request.headers.get(CACHE_PREFIX_HEADER, "")
+                    hints = request.headers.get(CACHE_HINTS_HEADER, "")
                     return response(204)
 
                 return httpx.MockTransport(handler)
@@ -1233,20 +1142,15 @@ class TestSeal:
             seal.handle_request(
                 httpx.Request("POST", "https://gateway.example/v1/chat/completions", headers=headers, content=body)
             )
-            assert "user_cache_secret" not in fields, "the secret never leaves the client"
-            return str(fields["cache_salt"]), prefix
+            return {name: fields[name] for name in SPEC_MEMBERS}, hints.partition("; n=")[0]
 
         got = scope("client-secret", "Bearer test-api-key", b'{"model":"test-model","user_cache_secret":"end-user"}')
         assert got == scope("end-user", "Bearer test-api-key", b'{"model":"test-model"}')
+        assert got[0] == cache_members("end-user"), "the body's own secret is the root secret of its request"
         assert scope("client-secret", "Bearer test-api-key", b'{"model":"test-model"}')[0] != got[0]
-        assert scope("test-secret", "Bearer test-api-key", SPEC_BODY) == (SPEC_SALT, SPEC_PREFIX)
-        assert scope("test-secret", "Bearer " + SPEC_ACCESS_TOKEN, SPEC_BODY) == (SPEC_SALT, SPEC_PREFIX), (
-            "an access token is keyed on its subject"
-        )
-        no_key = scope("test-secret", "", SPEC_BODY)
-        assert scope("test-secret", "Basic test-api-key", SPEC_BODY) == no_key
-        other = scope("test-secret", "Bearer other-api-key", SPEC_BODY)
-        assert no_key != other != (SPEC_SALT, SPEC_PREFIX), "each API key scopes its own cache"
+        spec = (SPEC_MEMBERS, spec_hints("pktsuc", 0).partition("; n=")[0])
+        for authorization in ("Bearer test-api-key", "Bearer other-api-key", "Basic test-api-key", ""):
+            assert scope(SPEC_SECRET, authorization, SPEC_BODY) == spec, "no credential enters a derivation"
 
     def test_no_secret_sets_only_the_model_header(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(_cachesecret, "resolve", lambda explicit: explicit or "")
@@ -1269,7 +1173,7 @@ class TestSeal:
             )
         )
         assert seen[0][MODEL_HEADER] == MODEL
-        assert CACHE_PREFIX_HEADER not in seen[0]
+        assert CACHE_HINTS_HEADER not in seen[0]
 
 
 class TestVerifications:
@@ -1285,7 +1189,7 @@ class TestVerifications:
 
     def test_ensure_verified_falls_over(self) -> None:
         hosts = ("a.example", "b.example", "c.example")
-        order = rank(hosts, MODEL, "")
+        order = list(hosts)
         attempts: list[str] = []
 
         def connect(host: str) -> httpx.BaseTransport:
@@ -1297,7 +1201,7 @@ class TestVerifications:
         seal = seal_transport(connect, catalog_entries=catalog(hosts))
         verified = facts_of(seal.ensure_verified(MODEL))
         assert verified.code_tag == order[2]
-        assert attempts == order, "replicas are tried in the model's fixed order until one verifies"
+        assert attempts == order, "replicas are tried in the order of the model's entry until one verifies"
         entries = {v.host: v for v in seal.replicas()}
         assert sorted(entries) == sorted(order), "every replica tried has an entry, failed ones included"
         assert facts_of(entries[order[2]].last_attempt[0]).code_tag == order[2]
@@ -1467,7 +1371,7 @@ class Pick(NamedTuple):
 
     model: str
     authorization: str
-    prefix: str
+    hints: str
     exclude: tuple[str, ...]
 
 
@@ -1525,7 +1429,7 @@ class SelectingGateway:
             Pick(
                 request.headers[MODEL_HEADER],
                 request.headers.get("Authorization", ""),
-                request.headers.get(CACHE_PREFIX_HEADER, ""),
+                request.headers.get(CACHE_HINTS_HEADER, ""),
                 tuple(exclude.split(",")) if exclude else (),
             )
         )
@@ -1578,34 +1482,39 @@ class SelectingGateway:
         enclave = fake_enclave(lambda: self.verify(replica), host=replica.host)
         return AsyncReplicaTransport(AsyncAttestedTransport(enclave, AsyncEHBPMode()), self.answer(replica.host))
 
-    def files(self, authorization: str = "", prefix: str = "") -> httpx.Request:
-        """A request for ``MODEL`` with the credential and the cache prefix."""
+    def files(self, authorization: str = "", hints: str = "") -> httpx.Request:
+        """A request for ``MODEL`` with the credential and the cache hints, which the client keeps as a caller
+        sets them on a request that it does not inject into."""
         headers = {MODEL_HEADER: MODEL}
         if authorization:
             headers["Authorization"] = authorization
-        if prefix:
-            headers[CACHE_PREFIX_HEADER] = prefix
+        if hints:
+            headers[CACHE_HINTS_HEADER] = hints
         return httpx.Request("GET", "https://gateway.example/v1/files", headers=headers)
 
-    def request(self, authorization: str = "", prefix: str = "") -> str:
+    def request(self, authorization: str = "", hints: str = "") -> str:
         """Sends ``files``, reads the answer to its end, and returns the label of the replica that answered it."""
-        reply = self.transport.handle_request(self.files(authorization, prefix))
+        reply = self.transport.handle_request(self.files(authorization, hints))
         reply.close()
         assert reply.status_code == 204
         return self.sent[-1]
 
-    async def request_async(self, authorization: str = "", prefix: str = "") -> str:
-        reply = await self.async_transport.handle_async_request(self.files(authorization, prefix))
+    async def request_async(self, authorization: str = "", hints: str = "") -> str:
+        reply = await self.async_transport.handle_async_request(self.files(authorization, hints))
         await reply.aclose()
         assert reply.status_code == 204
         return self.sent[-1]
 
+    def remembered(self) -> dict[tuple[str, str], str]:
+        """The label of the replica that the synchronous transport remembers for each memory key."""
+        return {key: replica.host for key, replica in self.transport._shared.memory.items()}
+
 
 class TestGatewaySelects:
-    def test_the_gateway_names_a_callers_first_replica(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_the_gateway_names_the_replica_of_a_request_that_has_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         gateway = SelectingGateway(monkeypatch, "first")
-        assert gateway.request("Bearer one", "prefix") == "first"
-        assert gateway.picks == [Pick(MODEL, "Bearer one", "prefix", ())], (
+        assert gateway.request("Bearer one", "v=1; p=a; n=10") == "first"
+        assert gateway.picks == [Pick(MODEL, "Bearer one", "v=1; p=a; n=10", ())], (
             "the gateway is asked with what it routes a request by"
         )
         for name, value in attestation_headers().items():
@@ -1613,36 +1522,52 @@ class TestGatewaySelects:
         assert len(bytes.fromhex(gateway.asked[0].url.params["nonce"])) == NONCE_SIZE
         assert gateway.verifications == {"first": 1}, "the replica is verified from the answer, before the request"
 
-        for prefix in ("prefix", "another prefix", ""):
-            assert gateway.request("Bearer one", prefix) == "first"
-        assert len(gateway.picks) == 1, "a caller with a replica asks for no other"
+        assert gateway.request("Bearer one", "v=1; p=a; n=4096") == "first"
+        assert len(gateway.picks) == 1, "a later request whose hints differ only in the size goes where the first went"
+        assert gateway.request("Bearer two", "v=1; p=a; n=10") == "first"
+        assert gateway.request("", "v=1; p=a; n=10") == "first"
+        assert len(gateway.picks) == 1, "and so does another credential: it is no part of what is remembered"
 
-        assert gateway.request("Bearer two", "prefix") == "first"
-        assert gateway.picks[1] == Pick(MODEL, "Bearer two", "prefix", ()), "each credential has its own replicas"
+        assert gateway.request("Bearer one", "v=1; p=b; n=10") == "first"
+        assert gateway.picks[1] == Pick(MODEL, "Bearer one", "v=1; p=b; n=10", ()), "other hints ask the gateway"
+        assert gateway.request("Bearer one") == "first"
+        assert gateway.picks[2] == Pick(MODEL, "Bearer one", "", ()), "and so does a request without any"
         assert gateway.verifications == {"first": 1}, "a replica that already verified is not verified again"
-
-        gateway.transport.ensure_verified(MODEL)
-        assert gateway.picks[2] == Pick(MODEL, "", "", ()), "a verification that no request started has no caller"
-        for name in ("Authorization", CACHE_PREFIX_HEADER):
-            assert name not in gateway.asked[2].headers, "no credential or prefix is invented"
         assert len({asked.url.params["nonce"] for asked in gateway.asked}) == 3, "each ask has a fresh nonce"
+        assert gateway.remembered() == {
+            (MODEL, "v=1; p=a"): "first",
+            (MODEL, "v=1; p=b"): "first",
+            (MODEL, ""): "first",
+        }, "one replica for each model and hints value without its size, and for the model alone without hints"
         assert [(v.host, v.reference, v.pinned_model) for v in gateway.transport.replicas()] == [
             ("first", "tinfoil-inference/test", MODEL)
         ]
 
-    def test_a_client_keeps_the_replicas_the_gateway_moves_it_to(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_a_verification_that_no_request_started_is_remembered_for_the_model_alone(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway = SelectingGateway(monkeypatch, "first", "second")
+        assert facts_of(gateway.transport.ensure_verified(MODEL)).code_tag == "first"
+        assert gateway.picks == [Pick(MODEL, "", "", ())]
+        for name in ("Authorization", CACHE_HINTS_HEADER):
+            assert name not in gateway.asked[0].headers, "no credential and no hints are invented"
+        assert gateway.request("Bearer one") == "first"
+        assert facts_of(gateway.transport.ensure_verified(MODEL)).code_tag == "first"
+        assert len(gateway.picks) == 1, "a request without hints uses the replica remembered for its model"
+
+    def test_a_seal_redirect_replaces_the_remembered_replica(self, monkeypatch: pytest.MonkeyPatch) -> None:
         gateway = SelectingGateway(monkeypatch, "first")
         gateway.reply = lambda label: seal_mismatch("second") if label == "first" else None
-        assert gateway.request("Bearer one", "moved") == "second"
+        assert gateway.request("Bearer one", "v=1; p=moved; n=1") == "second"
         assert gateway.sent == ["first", "second"], "the request is sealed again to the replica the gateway names"
+        assert gateway.remembered() == {(MODEL, "v=1; p=moved"): "second"}
 
         gateway.reply = lambda _: None
-        assert gateway.request("Bearer one", "moved") == "second", "a prefix stays on the replica it was moved to"
-        for prefix in ("p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"):
-            assert gateway.request("Bearer one", prefix) == rank(("first", "second"), prefix, "")[0], (
-                "another prefix goes to its own first of the replicas known"
-            )
-        assert len(gateway.picks) == 1, "replicas learnt from the gateway's answers need no new ask"
+        assert gateway.request("Bearer one", "v=1; p=moved; n=2") == "second", "later requests seal there directly"
+        assert gateway.sent == ["first", "second", "second"]
+        assert gateway.request("Bearer one", "v=1; p=other; n=1") == "first", "other hints go where the gateway says"
+        assert len(gateway.picks) == 2
+        assert gateway.remembered() == {(MODEL, "v=1; p=moved"): "second", (MODEL, "v=1; p=other"): "first"}
 
     def test_a_replica_that_fails_verification_is_left_out_of_the_next_answer(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1658,11 +1583,7 @@ class TestGatewaySelects:
         for label in ("bad", "worse"):
             assert tried[label].current is None
             assert isinstance(tried[label].last_attempt[1], AttestationError)
-        routes = gateway.transport._shared.routes
-        assert routes is not None
-        assert [replica.host for replica in routes.of(_Caller.of(MODEL, "Bearer one"))] == ["good"], (
-            "a replica that failed verification is never one of the caller's"
-        )
+        assert gateway.remembered() == {(MODEL, ""): "good"}, "a replica that failed verification is not remembered"
 
         never = SelectingGateway(monkeypatch, "bad")
         never.broken = {"bad"}
@@ -1670,26 +1591,28 @@ class TestGatewaySelects:
             never.transport.handle_request(never.files())
         assert len(never.picks) == MAX_PICK_ATTEMPTS, "the gateway is asked a bounded number of times"
         assert never.sent == []
+        assert never.remembered() == {}
         [reported] = never.transport.replicas()
         assert (reported.host, reported.current) == ("bad", None)
 
-    def test_a_known_replica_that_no_longer_verifies_is_replaced(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_a_remembered_replica_that_no_longer_verifies_is_replaced(self, monkeypatch: pytest.MonkeyPatch) -> None:
         gateway = SelectingGateway(monkeypatch, "first", "second")
         gateway.lifetime = timedelta(seconds=0.2)
-        assert gateway.request("Bearer one", "prefix") == "first"
+        assert gateway.request("Bearer one", "v=1; p=a; n=1") == "first"
         gateway.broken = {"first"}
         gateway.lifetime = timedelta(hours=1)
-        assert gateway.request("Bearer one", "prefix") == "first", "a valid verification is not made again"
+        assert gateway.request("Bearer one", "v=1; p=a; n=1") == "first", "a valid verification is not made again"
 
         time.sleep(0.25)
-        assert gateway.request("Bearer one", "prefix") == "second", (
-            "a replica whose verification ran out and fails is given up for a new one"
+        assert gateway.request("Bearer one", "v=1; p=a; n=1") == "second", (
+            "a replica whose verification ran out and fails is forgotten, and a new one asked for"
         )
         assert len(gateway.picks) == 2
-        assert gateway.request("Bearer one", "prefix") == "second"
-        assert len(gateway.picks) == 2, "the replica given up is not asked about again"
+        assert gateway.request("Bearer one", "v=1; p=a; n=1") == "second"
+        assert len(gateway.picks) == 2, "the new replica is remembered in its place"
+        assert gateway.remembered() == {(MODEL, "v=1; p=a"): "second"}
         tried = {v.host: v.current for v in gateway.transport.replicas()}
-        assert sorted(tried) == ["first", "second"], "it is still reported, with its failed attempt"
+        assert sorted(tried) == ["first", "second"], "the replica given up is still reported, with its failed attempt"
         assert tried["first"] is None
 
     def test_reverify_moves_on_from_a_replica_that_loses_its_verification(
@@ -1703,6 +1626,10 @@ class TestGatewaySelects:
             "a replica whose verification an attestation failure discards is given up for another"
         )
         assert len(gateway.picks) == 2, "the gateway is asked for the other replica"
+        assert gateway.remembered() == {(MODEL, ""): "second"}
+        # A reverification that fails is attempted twice, and the replica that takes over is verified from the
+        # gateway's answer and then again.
+        assert gateway.verifications == {"first": 3, "second": 2}, "the replica given up is not tried once more"
 
         gateway.broken = {"first", "second"}
         gateway.answers = ["second"]
@@ -1725,6 +1652,24 @@ class TestGatewaySelects:
             thread.join(5)
         assert answered == ["first"] * 4
         assert gateway.verifications == {"first": 1}, "the requests share one verification of the replica"
+
+    def test_remembers_a_bounded_number_of_requests(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        bound = 3
+        monkeypatch.setattr(_gateway, "MAX_REMEMBERED", bound)
+        gateway = SelectingGateway(monkeypatch, "first")
+        for n in range(bound):
+            gateway.request("Bearer one", f"v=1; p={n}; n=1")
+        assert len(gateway.picks) == bound
+        gateway.request("Bearer one", "v=1; p=0; n=2")
+        assert len(gateway.picks) == bound, "a remembered request asks for nothing"
+        gateway.request("Bearer one", "v=1; p=new; n=1")
+        assert gateway.remembered() == dict.fromkeys(
+            [(MODEL, "v=1; p=2"), (MODEL, "v=1; p=0"), (MODEL, "v=1; p=new")], "first"
+        ), "the entry that was used least recently is given up for the new one"
+        gateway.request("Bearer one", "v=1; p=1; n=1")
+        assert gateway.picks[-1].hints == "v=1; p=1; n=1", "and a later request with its key asks the gateway again"
+        assert len(gateway.picks) == bound + 2
+        assert len(gateway.remembered()) == bound
 
     @pytest.mark.parametrize(
         ("named", "error", "message"),
@@ -1785,7 +1730,7 @@ class TestGatewaySelects:
                     sent = listed.requests[-1]
                     assert str(sent.url) == target
                     assert sent.headers.get("Authorization") == headers.get("Authorization")
-                    for name in (SEAL_HEADER, MODEL_HEADER, CACHE_PREFIX_HEADER, ENCLAVE_URL_HEADER):
+                    for name in (SEAL_HEADER, MODEL_HEADER, CACHE_HINTS_HEADER, ENCLAVE_URL_HEADER):
                         assert name not in sent.headers, "nothing is sealed, so no replica is named"
         assert len(listed.requests) == 8
         assert gateway.picks == [], "the gateway is asked for no replica"
@@ -1818,28 +1763,28 @@ class TestGatewaySelects:
     def test_keeps_a_bounded_number_of_replicas(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(_gateway, "MAX_REPLICAS", 2)
         gateway = SelectingGateway(monkeypatch, "a", "a", "b", "c", "a", "d")
-        routes = gateway.transport._shared.routes
-        assert routes is not None
-        assert gateway.request("Bearer one") == "a"
-        assert gateway.request("Bearer two") == "a"
-        assert gateway.request("Bearer three") == "b"
+        one, two, three, four, five = (f"v=1; p={n}" for n in range(5))
+        assert gateway.request(hints=one) == "a"
+        assert gateway.request(hints=two) == "a"
+        assert gateway.request(hints=three) == "b"
         assert gateway.closed == []
 
-        assert gateway.request("Bearer four") == "c"
+        assert gateway.request(hints=four) == "c"
         assert gateway.closed == ["a"], "the replica used least recently is given up, and its connections closed"
         assert [v.host for v in gateway.transport.replicas()] == ["b", "c"]
-        for authorization in ("Bearer one", "Bearer two"):
-            assert routes.of(_Caller.of(MODEL, authorization)) == (), "it is gone from every caller"
+        assert gateway.remembered() == {(MODEL, three): "b", (MODEL, four): "c"}, (
+            "it is given up with every entry that names it"
+        )
 
-        assert gateway.request("Bearer one") == "a"
-        assert len(gateway.picks) == 5, "a caller whose replica was given up asks the gateway again"
+        assert gateway.request(hints=one) == "a"
+        assert len(gateway.picks) == 5, "a request whose replica was given up asks the gateway again"
         assert gateway.verifications["a"] == 2, "and a replica that was given up is verified again"
         assert gateway.closed == ["a", "b"]
 
-        assert gateway.request("Bearer four") == "c"
-        assert gateway.request("Bearer five") == "d"
+        assert gateway.request(hints=four) == "c"
+        assert gateway.request(hints=five) == "d"
         assert gateway.closed == ["a", "b", "a"], "a replica that was used since stays, and the other is given up"
-        assert gateway.request("Bearer three") == "d"
+        assert gateway.request(hints=three) == "d"
         assert gateway.closed == ["a", "b", "a"], "a replica that is already kept takes no other's place"
         assert len(gateway.picks) == 7
 
@@ -1849,7 +1794,7 @@ class TestGatewaySelects:
         labels = [f"replica-{n}" for n in range(20)]
         gateway = SelectingGateway(monkeypatch, *labels)
         for n, label in enumerate(labels):
-            assert gateway.request(f"Bearer {n}") == label
+            assert gateway.request(hints=f"v=1; p={n}") == label
             assert len(gateway.transport._shared.enclaves) <= bound
         assert [v.host for v in gateway.transport.replicas()] == labels[-bound:]
         assert gateway.closed == labels[:-bound]
@@ -1868,7 +1813,7 @@ class TestGatewaySelects:
         assert all(v.current is None and isinstance(v.last_attempt[1], AttestationError) for v in reported)
         assert failing.closed == labels[: asked - bound], "and given up when they were used least recently"
 
-    def test_a_redirect_to_a_replica_that_fails_verification_is_not_added_to_the_caller(
+    def test_a_redirect_to_a_replica_that_fails_verification_is_not_remembered(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         gateway = SelectingGateway(monkeypatch, "first")
@@ -1877,33 +1822,26 @@ class TestGatewaySelects:
         with pytest.raises(AttestationError, match="following gateway route to enclave bogus"):
             gateway.transport.handle_request(gateway.files("Bearer one"))
         assert gateway.sent == ["first"], "nothing is sent to the replica that failed verification"
-        routes = gateway.transport._shared.routes
-        assert routes is not None
-        assert [replica.host for replica in routes.of(_Caller.of(MODEL, "Bearer one"))] == ["first"]
+        assert gateway.remembered() == {(MODEL, ""): "first"}
         assert {v.host: v.current is not None for v in gateway.transport.replicas()} == {
             "bogus": False,
             "first": True,
-        }, "the replica that failed is reported, and is not one of the caller's"
+        }, "the replica that failed is reported, and takes no remembered replica's place"
 
     def test_keeps_no_credential(self, monkeypatch: pytest.MonkeyPatch) -> None:
         gateway = SelectingGateway(monkeypatch, "first")
         gateway.reply = lambda label: seal_mismatch("second") if label == "first" else None
-        for authorization in ("Bearer one", "Bearer two"):
-            assert gateway.request(authorization, "prefix") == "second"
+        for authorization, hints in (("Bearer one", "v=1; p=one; n=1"), ("Bearer two", "v=1; p=two; n=1")):
+            assert gateway.request(authorization, hints) == "second"
         gateway.transport.ensure_verified(MODEL)
         assert [pick.authorization for pick in gateway.picks] == ["Bearer one", "Bearer two", ""], (
             "the header is sent on its own request for a replica"
         )
-        routes = gateway.transport._shared.routes
-        assert routes is not None
-        assert set(routes._known) == {
-            _Caller(MODEL, hashlib.sha256(header).digest()) for header in (b"Bearer one", b"Bearer two", b"")
-        }, "callers are kept by the digest of their header"
         kept = list(kept_text(gateway.transport))
-        assert hashlib.sha256(b"Bearer one").digest() in kept, "the client's whole state is looked through"
+        assert "v=1; p=one" in kept, "the client's whole state is looked through"
         for text in kept:
             assert b"Bearer" not in (text if isinstance(text, bytes) else text.encode()), (
-                "and the header itself is not kept after the request that carried it"
+                "and no credential is kept after the request that carried it"
             )
 
     def test_one_label_named_with_two_entries_is_tried_under_each(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1922,23 +1860,6 @@ class TestGatewaySelects:
             ("label", first, False),
             ("label", second, True),
         ]
-
-        # Two answers to concurrent first requests leave a caller with both replicas of the label.
-        gateway = SelectingGateway(monkeypatch, "label")
-        gateway.entries = [{PROJECT_HEADER: first}]
-        gateway.lifetime = timedelta(seconds=0.2)
-        assert gateway.transport.handle_request(unpinned).status_code == 204
-        caller = _Caller.of("unpinned", "Bearer one")
-        routes = gateway.transport._shared.routes
-        assert routes is not None
-        routes.learn(caller, _Replica("label", second, "unpinned"))
-        gateway.lifetime = timedelta(hours=1)
-        gateway.broken = {("label", first)}
-        time.sleep(0.25)
-        assert gateway.transport.handle_request(unpinned).status_code == 204
-        assert gateway.verified.count(("label", second)) == 1, "the caller's other replica of the label is tried"
-        assert len(gateway.picks) == 1, "before the gateway is asked again"
-        assert routes.of(caller) == (_Replica("label", second, "unpinned"),)
 
     @pytest.mark.parametrize(("status", "headers", "body"), REFUSALS, ids=REFUSAL_IDS)
     @pytest.mark.asyncio
@@ -2062,20 +1983,42 @@ class TestGatewaySelects:
         def connect(host: str) -> httpx.BaseTransport:
             def handler(request: httpx.Request) -> httpx.Response:
                 sent.append((request.headers.get("Authorization", ""), request.headers[SEAL_HEADER]))
-                return response(204)
+                moved = request.headers.get(CACHE_HINTS_HEADER, "").startswith("v=1; p=moved")
+                return seal_mismatch("c.example") if moved and host != "c.example" else response(204)
 
             return httpx.MockTransport(handler)
 
         hosts = ("a.example", "b.example", "c.example")
         seal = seal_transport(connect, catalog_entries=catalog(hosts))
-        for authorization in ("Bearer one", "Bearer two", ""):
-            headers = {MODEL_HEADER: MODEL, CACHE_PREFIX_HEADER: "prefix", "Authorization": authorization}
+
+        def get(authorization: str, hints: str) -> None:
+            headers = {MODEL_HEADER: MODEL, CACHE_HINTS_HEADER: hints, "Authorization": authorization}
             seal.handle_request(httpx.Request("GET", "https://gateway.example/v1/files", headers=headers))
-        first = rank(hosts, "prefix", "")[0]
-        assert sent == [("Bearer one", first), ("Bearer two", first), ("", first)], (
-            "every credential's replicas are the entry's hosts"
+
+        for authorization in ("Bearer one", "Bearer two", ""):
+            get(authorization, "v=1; p=a; n=1")
+        taken = sent[0][1]
+        assert taken in hosts
+        assert sent == [("Bearer one", taken), ("Bearer two", taken), ("", taken)], (
+            "a request that no replica is remembered for takes a host of the entry, which every credential then uses"
         )
         seal.ensure_verified(MODEL)
+
+        sent.clear()
+        get("Bearer one", "v=1; p=moved; n=1")
+        assert sent[-1][1] == "c.example"
+        moved = len(sent)
+        get("Bearer one", "v=1; p=moved; n=2")
+        get("Bearer one", "v=1; p=a; n=2")
+        assert [host for _, host in sent[moved:]] == ["c.example", taken], (
+            "a seal redirect replaces the replica that is remembered for the request, and for no other"
+        )
+
+        sent.clear()
+        requests = 32  # enough for a random choice to reach more than one host
+        for n in range(requests):
+            get("", f"v=1; p=spread-{n}; n=1")
+        assert len({host for _, host in sent}) > 1, "requests that no replica is remembered for spread over the hosts"
 
     def test_a_sealed_request_carries_no_expect_header(self, monkeypatch: pytest.MonkeyPatch) -> None:
         seen: list[httpx.Headers] = []
@@ -2091,7 +2034,7 @@ class TestGatewaySelects:
             "POST",
             "https://gateway.example/v1/chat/completions",
             headers={"Content-Type": "application/json"},
-            content=b'{"model":"test-model","messages":[{"role":"user","content":"' + LONG.encode() + b'"}]}',
+            content=SPEC_BODY,
         )
         assert gateway.transport.handle_request(request).status_code == 204
         assert [headers[SEAL_HEADER] for headers in seen] == ["first", "second"]
@@ -2102,6 +2045,7 @@ class TestGatewaySelects:
 class TestFetchReplica:
     NONCE = b"n" * NONCE_SIZE
     KEY = "Bearer key"
+    HINTS = "v=1; p=2887dac03c29918ecc3f73d87cbdcb32; n=36"
     LABEL = "0123456789abcdef0123456789abcdef"
 
     def test_asks_the_gateway_and_reads_its_answer(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2110,16 +2054,16 @@ class TestFetchReplica:
         monkeypatch.setattr(_fetch, "_TRANSPORT", recorder.transport)
         label, entry, document = selected(
             fetch_replica(
-                "https://gateway.example/mount/", "m", self.KEY, "prefix", self.NONCE, ["a", "b.example:8443"]
+                "https://gateway.example/mount/", "m", self.KEY, self.HINTS, self.NONCE, ["a", "b.example:8443"]
             )
         )
         asked = recorder.requests[-1]
         root = "https://gateway.example/mount/replica-attestation?nonce=" + self.NONCE.hex()
         assert str(asked.url) == root + "&exclude=a,b.example%3A8443"
-        assert (asked.headers[MODEL_HEADER], asked.headers["Authorization"], asked.headers[CACHE_PREFIX_HEADER]) == (
+        assert (asked.headers[MODEL_HEADER], asked.headers["Authorization"], asked.headers[CACHE_HINTS_HEADER]) == (
             "m",
             "Bearer key",
-            "prefix",
+            self.HINTS,
         )
         for name, value in attestation_headers().items():
             assert asked.headers[name] == value
@@ -2132,7 +2076,7 @@ class TestFetchReplica:
         asked = recorder.requests[-1]
         assert str(asked.url) == "https://gateway.example/replica-attestation?nonce=" + self.NONCE.hex()
         assert "Authorization" not in asked.headers, "no credential is invented for a caller without one"
-        assert CACHE_PREFIX_HEADER not in asked.headers
+        assert CACHE_HINTS_HEADER not in asked.headers
         assert entry == CatalogEntry("tinfoilsh/m", (self.LABEL,), "tinfoil-inference/m")
 
     @pytest.mark.parametrize(
@@ -2216,9 +2160,9 @@ class TestFetchReplica:
         monkeypatch.setattr(_fetch, "_TRANSPORT", recorder.transport)
         monkeypatch.setattr(_fetch, "_ASYNC_TRANSPORT", recorder.async_transport)
         with pytest.raises(NetworkError, match=str(status)):
-            fetch_replica("https://gateway.example/", "m", self.KEY, "prefix", self.NONCE, [])
+            fetch_replica("https://gateway.example/", "m", self.KEY, self.HINTS, self.NONCE, [])
         with pytest.raises(NetworkError, match=str(status)):
-            await fetch_replica_async("https://gateway.example/", "m", self.KEY, "prefix", self.NONCE, [])
+            await fetch_replica_async("https://gateway.example/", "m", self.KEY, self.HINTS, self.NONCE, [])
         sent = [str(request.url.copy_with(query=None)) for request in recorder.requests]
         assert sent == ["https://gateway.example/replica-attestation"] * 2, "nothing is sent to the redirect's target"
 
@@ -2228,15 +2172,15 @@ class TestFetchReplica:
         recorder = Recorder(lambda _: response(200, b"document", answer))
         monkeypatch.setattr(_fetch, "_ASYNC_TRANSPORT", recorder.async_transport)
         label, entry, document = selected(
-            await fetch_replica_async("https://gateway.example/mount", "m", self.KEY, "prefix", self.NONCE, ["a"])
+            await fetch_replica_async("https://gateway.example/mount", "m", self.KEY, self.HINTS, self.NONCE, ["a"])
         )
         asked = recorder.requests[-1]
         root = "https://gateway.example/mount/replica-attestation?nonce=" + self.NONCE.hex()
         assert str(asked.url) == root + "&exclude=a"
-        assert (asked.headers[MODEL_HEADER], asked.headers["Authorization"], asked.headers[CACHE_PREFIX_HEADER]) == (
+        assert (asked.headers[MODEL_HEADER], asked.headers["Authorization"], asked.headers[CACHE_HINTS_HEADER]) == (
             "m",
             "Bearer key",
-            "prefix",
+            self.HINTS,
         )
         assert (label, entry, document) == (
             self.LABEL,
@@ -2248,33 +2192,14 @@ class TestFetchReplica:
             await fetch_replica_async("https://gateway.example/", "m", self.KEY, "", self.NONCE, [])
 
 
-def test_routes_keep_a_bounded_number_of_callers_and_replicas() -> None:
-    routes = _Routes()
-    caller = _Caller.of("m")
-    for i in range(MAX_CALLER_REPLICAS + 1):
-        routes.learn(caller, _Replica("r" * (i + 1), "ref", "m"))
-    routes.learn(caller, _Replica("rr", "ref", "m"))
-    known = routes.of(caller)
-    assert len(known) == MAX_CALLER_REPLICAS
-    assert _Replica("r", "ref", "m") not in known, "a full list gives up its oldest replica"
-    routes.forget(caller, _Replica("rr", "ref", "m"))
-    assert _Replica("rr", "ref", "m") not in routes.of(caller)
-    only = _Caller.of("one")
-    routes.learn(only, _Replica("r", "ref", "one"))
-    routes.forget(only, _Replica("r", "ref", "one"))
-    assert only not in routes._known, "a caller without a replica left takes no place in the table"
-
-    for i in range(MAX_CALLERS):
-        routes.learn(_Caller.of("m", "k" * (i + 1)), _Replica("r", "ref", "m"))
-    assert len(routes._known) == MAX_CALLERS, "a new caller takes the place of one other, not of all"
-    assert routes.of(caller) == (), "the caller that has been known the longest is the one given up"
-    assert routes.of(_Caller.of("m", "k")) != ()
-
-    routes.learn(_Caller.of("m", "k"), _Replica("other", "ref", "m"))
-    routes.forget_everywhere(_Replica("r", "ref", "m"))
-    assert routes._known == {_Caller.of("m", "k"): (_Replica("other", "ref", "m"),)}, (
-        "a replica that is given up is gone from every caller, and a caller without one from the table"
-    )
+def test_a_memory_key_is_the_model_and_the_hints_without_the_size() -> None:
+    first, later = spec_hints("pktsuc", 174), spec_hints("pktsuc", 269)
+    assert memory_key(MODEL, first) == memory_key(MODEL, later) == (MODEL, first.removesuffix("; n=174"))
+    assert memory_key("another-model", first) != memory_key(MODEL, first)
+    assert memory_key(MODEL, spec_hints("pktsuc", 174, c="0" * 32)) != memory_key(MODEL, first)
+    assert memory_key(MODEL, "") == (MODEL, ""), "a request without hints is remembered by its model alone"
+    assert memory_key(MODEL, "v=1; p=a") == (MODEL, "v=1; p=a"), "hints without a size are the key as they are"
+    assert memory_key(MODEL, "v=1; n=1; p=a; n=2") == (MODEL, "v=1; n=1; p=a"), "only the last member is cut"
 
 
 EARLY_BODY_BYTES = 4 << 20
@@ -2390,41 +2315,6 @@ def test_a_seal_redirect_that_arrives_while_the_body_is_sent() -> None:
         assert "Expect" not in head, "the client asks for no leave to send its body"
 
 
-def test_prompts_under_the_floor_are_not_kept_on_one_replica() -> None:
-    """A prompt under the floor goes to any replica, as a request without a prefix does; a prompt at the floor
-    goes to its prefix's replica."""
-    hosts = ("a.example", "b.example", "c.example", "d.example")
-    requests = 32  # enough for a random choice to reach more than one replica
-
-    def sealed_to(prompt: str) -> tuple[str, str]:
-        """The replica that a new client seals a chat request with ``prompt`` to, and the request's prefix."""
-        sealed: list[tuple[str, str]] = []
-
-        def connect(host: str) -> httpx.BaseTransport:
-            def handler(request: httpx.Request) -> httpx.Response:
-                sealed.append((host, request.headers.get(CACHE_PREFIX_HEADER, "")))
-                return response(204)
-
-            return httpx.MockTransport(handler)
-
-        seal = seal_transport(connect, catalog_entries=catalog(hosts), secret=SPEC_SECRET)
-        body = '{"model":"test-model","messages":[{"role":"user","content":"' + prompt + '"}]}'
-        seal.handle_request(
-            httpx.Request(
-                "POST",
-                "https://gateway.example/v1/chat/completions",
-                headers={"Content-Type": "application/json"},
-                content=body.encode(),
-            )
-        )
-        return sealed[0]
-
-    assert len({sealed_to("hello")[0] for _ in range(requests)}) > 1, "a short prompt reaches more than one replica"
-    for _ in range(requests):
-        host, prefix = sealed_to(LONG)
-        assert host == rank(hosts, prefix, "")[0], "a long prompt is sent to its prefix's replica"
-
-
 def test_replicas_without_network() -> None:
     entries: Catalog = {
         "pinned": CatalogEntry(project="tinfoil-inference/pinned", hosts=("a.example",)),
@@ -2505,7 +2395,7 @@ async def test_async_gateway_transport() -> None:
     assert (await seal.handle_async_request(request)).status_code == 204
     assert len(bodies) == 2
     assert bodies[0] == bodies[1]
-    assert json.loads(bodies[0])["cache_salt"] == SPEC_SALT
+    assert json.loads(bodies[0]) == {**json.loads(SPEC_BODY), **SPEC_MEMBERS}
     assert facts_of(await seal.ensure_verified(MODEL)).code_tag == INITIAL
     assert [v.host for v in seal.replicas()] == [INITIAL, "next.example"]
     await seal.aclose()
@@ -2518,21 +2408,25 @@ async def test_async_gateway_transport() -> None:
 async def test_async_gateway_selects(monkeypatch: pytest.MonkeyPatch) -> None:
     gateway = SelectingGateway(monkeypatch, "bad", "first", "second")
     gateway.broken = {"bad"}
-    assert await gateway.request_async("Bearer one", "prefix") == "first"
-    assert gateway.picks == [Pick(MODEL, "Bearer one", "prefix", ()), Pick(MODEL, "Bearer one", "prefix", ("bad",))]
+    hints = "v=1; p=a; n=1"
+    assert await gateway.request_async("Bearer one", hints) == "first"
+    assert gateway.picks == [Pick(MODEL, "Bearer one", hints, ()), Pick(MODEL, "Bearer one", hints, ("bad",))]
     assert gateway.verifications == {"bad": 1, "first": 1}
     assert gateway.sent == ["first"], "nothing is sent to the replica that failed verification"
-    assert await gateway.request_async("Bearer one", "another prefix") == "first"
-    assert len(gateway.picks) == 2, "a caller with a replica asks for no other"
+    assert await gateway.request_async("Bearer two", "v=1; p=a; n=2") == "first"
+    assert len(gateway.picks) == 2, "a request whose hints differ only in the size asks for no other replica"
 
     gateway.reply = lambda label: seal_mismatch("moved") if label == "first" else None
-    assert await gateway.request_async("Bearer one", "prefix") == "moved"
+    assert await gateway.request_async("Bearer one", hints) == "moved"
     gateway.reply = lambda _: None
-    assert await gateway.request_async("Bearer one", "prefix") == "moved", "a prefix stays where it was moved to"
-    assert len(gateway.picks) == 2, "a replica learnt from a redirect needs no new ask"
+    assert await gateway.request_async("Bearer one", hints) == "moved", "a redirect replaces the remembered replica"
+    assert len(gateway.picks) == 2
+    assert {key: replica.host for key, replica in gateway.async_transport._shared.memory.items()} == {
+        (MODEL, "v=1; p=a"): "moved"
+    }
 
     assert facts_of(await gateway.async_transport.ensure_verified(MODEL)).code_tag == "second"
-    assert gateway.picks[2] == Pick(MODEL, "", "", ()), "a verification that no request started has no caller"
+    assert gateway.picks[2] == Pick(MODEL, "", "", ()), "a verification that no request started has no credential"
     gateway.broken = {"second"}
     gateway.answers = ["first"]
     assert facts_of(await gateway.async_transport.reverify(MODEL)).code_tag == "first", (
@@ -2576,30 +2470,53 @@ async def test_async_gateway_selects(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_async_gateway_replaces_a_remembered_replica_that_no_longer_verifies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gateway = SelectingGateway(monkeypatch, "first", "second")
+    gateway.lifetime = timedelta(seconds=0.2)
+    assert await gateway.request_async(hints="v=1; p=a; n=1") == "first"
+    gateway.broken = {"first"}
+    gateway.lifetime = timedelta(hours=1)
+    await asyncio.sleep(0.25)
+    assert await gateway.request_async(hints="v=1; p=a; n=2") == "second", (
+        "a replica whose verification ran out and fails is forgotten, and a new one asked for"
+    )
+    assert await gateway.request_async(hints="v=1; p=a; n=3") == "second"
+    assert len(gateway.picks) == 2
+    assert facts_of(await gateway.async_transport.ensure_verified(MODEL)).code_tag == "second"
+    gateway.broken = {"first", "second"}
+    gateway.answers = ["third"]
+    assert facts_of(await gateway.async_transport.reverify(MODEL)).code_tag == "third"
+    assert gateway.verifications == {"first": 3, "second": 3, "third": 2}, "a replica given up is not tried once more"
+
+
+@pytest.mark.asyncio
 async def test_async_gateway_keeps_a_bounded_number_of_replicas(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_gateway, "MAX_REPLICAS", 2)
     gateway = SelectingGateway(monkeypatch, "bad", "a", "b", "c", "a")
     gateway.broken = {"bad"}
-    routes = gateway.async_transport._shared.routes
-    assert routes is not None
-    assert await gateway.request_async("Bearer one") == "a"
+    one, two, three, four, five = (f"v=1; p={n}" for n in range(5))
+    memory = gateway.async_transport._shared.memory
+    assert await gateway.request_async(hints=one) == "a"
     assert {v.host: v.current is not None for v in gateway.async_transport.replicas()} == {"a": True, "bad": False}, (
         "a replica that failed verification is reported, within the same bound"
     )
     assert gateway.closed == []
-    assert await gateway.request_async("Bearer two") == "b"
+    assert await gateway.request_async(hints=two) == "b"
     assert gateway.closed == ["bad"], "and is given up when it is the one used least recently"
-    assert await gateway.request_async("Bearer one") == "a"
-    assert await gateway.request_async("Bearer three") == "c"
+    assert await gateway.request_async(hints=one) == "a"
+    assert await gateway.request_async(hints=three) == "c"
     assert gateway.closed == ["bad", "b"], "the replica used least recently is given up, and its connections closed"
-    assert routes.of(_Caller.of(MODEL, "Bearer two")) == (), "it is gone from its caller"
+    assert {key: replica.host for key, replica in memory.items()} == {(MODEL, one): "a", (MODEL, three): "c"}, (
+        "with the entry that names it"
+    )
     assert [v.host for v in gateway.async_transport.replicas()] == ["a", "c"]
-    assert await gateway.request_async("Bearer two") == "a"
+    assert await gateway.request_async(hints=two) == "a"
     assert gateway.verifications["a"] == 1, "a replica that is kept is not verified again"
-    assert await gateway.request_async("Bearer four") == "a"
-    assert await gateway.request_async("Bearer five") == "a"
+    assert await gateway.request_async(hints=four) == "a"
+    assert await gateway.request_async(hints=five) == "a"
     assert len(gateway.async_transport._shared.enclaves) == 2
-    assert "Bearer" not in repr(routes._known), "callers are kept without their header"
 
 
 def test_a_catalog_client_keeps_a_bounded_number_of_replicas(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2619,12 +2536,12 @@ def test_a_catalog_client_keeps_a_bounded_number_of_replicas(monkeypatch: pytest
         verified.append(host)
         return Connections(fixed_response(204))
 
-    seal = seal_transport(connect, catalog_entries=catalog(hosts))
-    prefixes = {rank(hosts, f"prefix-{n}", "")[0]: f"prefix-{n}" for n in range(64)}
+    entries = {f"model-{host}": CatalogEntry(project="tinfoil-inference/test", hosts=(host,)) for host in hosts}
+    seal = seal_transport(connect, catalog_entries=entries)
 
     def request(host: str) -> None:
-        """Sends a request whose prefix puts ``host`` first."""
-        headers = {MODEL_HEADER: MODEL, CACHE_PREFIX_HEADER: prefixes[host]}
+        """Sends a request for the model that ``host`` alone serves."""
+        headers = {MODEL_HEADER: f"model-{host}"}
         seal.handle_request(httpx.Request("GET", "https://gateway.example/v1/files", headers=headers)).close()
 
     for host in hosts:

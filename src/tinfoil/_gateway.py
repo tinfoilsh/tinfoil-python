@@ -3,44 +3,42 @@
 The gateway is an HTTP origin that authenticates the API key, selects a
 replica and copies bytes. It is not attested and holds no HPKE key, so the
 routing inputs travel in plaintext headers: ``X-Tinfoil-Model`` names the
-model, ``X-Tinfoil-Cache-Prefix`` keys what Tinfoil's inference router keys a
-request on, so that a conversation stays on one replica, and
-``X-Tinfoil-Seal`` names the enclave the body was sealed to. A ``412`` naming
-another enclave is a seal redirect: the named host is verified and the request
-re-sealed to it.
+model, ``X-Tinfoil-Cache-Hints`` carries keyed tokens of the fields that make
+requests share a prompt prefix, so that the gateway can keep a conversation on
+one replica, and ``X-Tinfoil-Seal`` names the enclave the body was sealed to.
+A ``412`` naming another enclave is a seal redirect: the named host is verified
+and the request re-sealed to it.
 
-The gateway selects the replica of a caller that knows none: the client asks
-it for one, and the answer carries the replica's attestation document, which
+The client remembers one replica for each model and hints value. The gateway
+selects the replica of a request that the client remembers none for: the client
+asks it for one, and the answer carries the replica's attestation document, which
 the client verifies under its own policy before it seals anything. An answer
 with an error status is the gateway's refusal to select a replica: it answers
 the request itself, and is returned as the request's response. The gateway
 names a replica by a label, which stands where a catalog's host stands and is
-never resolved or connected to. With a caller-supplied catalog the client
-selects among the hosts that the catalog lists, and the gateway is never asked.
+never resolved or connected to. With a caller-supplied catalog the client takes
+a host of the model's entry instead, and the gateway is never asked.
 """
 
 from __future__ import annotations
 
-import base64
 import email.message
 import email.parser
 import email.policy
 import hashlib
 import hmac
 import json
-import re
 import secrets
+import sys
 import threading
 import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Generic, NoReturn, Protocol, TypeVar
+from typing import Generic, Protocol, TypeVar
 from urllib.parse import quote
 
 import httpx
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from tinfoil import _cachesecret
 from tinfoil._chain import (
@@ -100,7 +98,7 @@ CATALOG_PATH = "/catalog"
 CATALOG_FETCH_TIMEOUT = 10.0
 MAX_CATALOG_BYTES = 2 << 20
 REPLICA_ATTESTATION_PATH = "replica-attestation"
-"""The path, under the gateway's URL, that answers with a replica for a caller and the replica's document."""
+"""The path, under the gateway's URL, that answers with a replica for a request and the replica's document."""
 MODELS_PATH = "/models"
 """Ends the path of a request for the model list."""
 TRUSTED_REPO_OWNER = "tinfoilsh/"
@@ -108,39 +106,32 @@ TRUSTED_PROJECT_NAMESPACE = "tinfoil-inference/"
 """The config registry namespace of Tinfoil's model enclaves, which the client trusts without a pin."""
 
 MODEL_HEADER = "X-Tinfoil-Model"
-CACHE_PREFIX_HEADER = "X-Tinfoil-Cache-Prefix"
+CACHE_HINTS_HEADER = "X-Tinfoil-Cache-Hints"
 SEAL_HEADER = "X-Tinfoil-Seal"
 PROJECT_HEADER = "X-Tinfoil-Project"
 REPO_HEADER = "X-Tinfoil-Repo"
 """The response headers that name what the replica of a replica attestation answer is verified against."""
 MAX_SEAL_REDIRECTS = 3
-MAX_REROUTED = 1024
-MAX_CALLERS = 1024
-MAX_CALLER_REPLICAS = 64
-"""How many callers' replicas a transport keeps, and how many replicas of each."""
+MAX_REMEMBERED = 1024
+"""How many requests a transport remembers the replica of, each by its model and its cache hints."""
 MAX_REPLICAS = 256
-"""How many replicas a transport keeps verification state and connections for, whichever callers they belong to."""
+"""How many replicas a transport keeps verification state and connections for, whichever requests they serve."""
 MAX_PICK_ATTEMPTS = 3
 """How many replicas a request asks the gateway for while each one fails verification."""
 MAX_MULTIPART_BODY_SIZE = 64 << 20
 
-# The engine's cache salt is derived here: no router sits between a gateway client and the engine.
-CACHE_SALT_DOMAIN_TAG = b"tinfoil/client-cache-salt/v2"
-CACHE_ROUTE_DOMAIN_TAG = b"tinfoil/client-cache-route/v3"
-JWT_PARTS = 3
-ACCESS_JWT_TYPE = "at+jwt"
-MEDIA_TYPE_PREFIX = "application/"
-"""An access token has ``JWT_PARTS`` parts and a header whose ``typ`` is ``ACCESS_JWT_TYPE``, in any case, with or
-without ``MEDIA_TYPE_PREFIX``."""
-BASE64_GROUP_CHARS = 4
-"""An unpadded base64url encoding lacks the padding that fills its last group of this many characters."""
-
-PREFIX_WINDOW_BYTES = 1024
-MIN_PREFIX_PROMPT_BYTES = 4096
-"""A cache prefix covers what the model router keys a request on, under the router's bounds, so that a gateway keeps
-together the requests that a router keeps together: the ``prompt_cache_key``, and the tools, the system message and
-the first user message within ``PREFIX_WINDOW_BYTES`` between the three. As with the router, only a prompt of at
-least ``MIN_PREFIX_PROMPT_BYTES``, or a request with a ``prompt_cache_key``, has one."""
+HINTS_INFO = b"tinfoil/client-cache-hints/v1"
+HINTS_VERSION = "v=1"
+HINTS_SIZE_MEMBER = "; n="
+"""Leads the size of the body, the last member of the cache hints."""
+HINT_TOKEN_BYTES = 16
+HINT_FIELD_BYTES = 1024
+"""The cache hints of a request tell a gateway which requests share a prompt prefix without telling it what they
+say: a token for the cache partition, one for the ``prompt_cache_key``, one each for the tools, the system message
+and the first user message within ``HINT_FIELD_BYTES`` of its own, and one for the whole first user message. Each
+is a keyed hash under a key that is derived from the root secret."""
+SYSTEM_ROLES = ("system", "developer")
+"""Clients use either role for the system prompt."""
 PROMPT_CACHE_KEY_FIELD = "prompt_cache_key"
 CHAT_COMPLETIONS_PATH = "/chat/completions"
 COMPLETIONS_PATH = "/completions"
@@ -416,116 +407,11 @@ class _Policy:
         return self.verifier if pin is None else pin.verifier
 
 
-def rank(hosts: tuple[str, ...] | list[str], prefix: str, first: str) -> list[str]:
-    """``hosts`` by descending rendezvous score for the cache ``prefix``, or in random order without one, with
-    ``first`` moved to the front when it is among them."""
-    ordered = list(hosts)
-    if not prefix:
-        secrets.SystemRandom().shuffle(ordered)
-        return ordered
-
-    def score(host: str) -> int:
-        digest = hashlib.sha256(f"{prefix}\x00{host}".encode()).digest()
-        return int.from_bytes(digest[:8], "big")
-
-    ordered.sort(key=score, reverse=True)
-    if first in ordered:
-        ordered.remove(first)
-        ordered.insert(0, first)
-    return ordered
-
-
-def bearer_credential(authorization: str) -> str:
-    """The credential of a Bearer authorization, whose scheme is case-insensitive, and "" for any other scheme."""
-    scheme, separator, credential = authorization.strip().partition(" ")
-    if not separator or scheme.lower() != "bearer":
-        return ""
-    return credential.strip()
-
-
-_UNPADDED_BASE64URL = re.compile("[A-Za-z0-9_-]+")
-
-
-def _base64url(part: str) -> bytes | None:
-    """The bytes that ``part`` is the unpadded base64url encoding of, and None when it is not one."""
-    if _UNPADDED_BASE64URL.fullmatch(part) is None:
-        return None
-    try:
-        return base64.urlsafe_b64decode(part + "=" * (-len(part) % BASE64_GROUP_CHARS))
-    except ValueError:
-        return None
-
-
-def _not_json(constant: str) -> NoReturn:
-    """Refuses ``NaN`` and the infinities, which the decoder reads and JSON does not have."""
-    raise ValueError(f"{constant} is not JSON")
-
-
-def _json_object(part: str) -> dict[str, object] | None:
-    """The JSON object that ``part`` is the unpadded base64url encoding of, and None when it is not one."""
-    encoded = _base64url(part)
-    if encoded is None:
-        return None
-    try:
-        value = json.loads(encoded.decode(), parse_constant=_not_json)
-    except (ValueError, RecursionError):
-        return None
-    return value if isinstance(value, dict) else None
-
-
-def cache_identity(api_key: str) -> str:
-    """What the cache salt and the cache prefix of ``api_key`` are keyed on: the subject of an access token, so that
-    a caller keeps both when its token is renewed, and ``api_key`` itself otherwise. Nothing in the token is
-    verified, and the subject authorizes nothing: the replica verifies the token before it serves the request."""
-    parts = api_key.split(".")
-    if len(parts) != JWT_PARTS or not _base64url(parts[2]):
-        return api_key
-    header, claims = _json_object(parts[0]), _json_object(parts[1])
-    if header is None or claims is None:
-        return api_key
-    kind, subject = header.get("typ"), claims.get("sub")
-    if not isinstance(kind, str) or kind.lower().removeprefix(MEDIA_TYPE_PREFIX) != ACCESS_JWT_TYPE:
-        return api_key
-    return subject if isinstance(subject, str) and subject else api_key
-
-
-def _hkdf(secret: str, api_key: str, info: bytes) -> bytes:
-    salt = _utf8(cache_identity(api_key))
-    return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=info).derive(secret.encode())
-
-
-def cache_salt(secret: str, api_key: str) -> str:
-    """The engine's cache salt for ``secret`` under the ``cache_identity`` of ``api_key``: unpadded base64url of
-    the derived key."""
-    return base64.urlsafe_b64encode(_hkdf(secret, api_key, CACHE_SALT_DOMAIN_TAG)).rstrip(b"=").decode()
-
-
-def cache_prefix(secret: str, api_key: str, keyed: bytes) -> str:
-    """The routing prefix for ``keyed``, a request's ``prefix_input``, under ``secret`` and the ``cache_identity``
-    of ``api_key``: lowercase hex HMAC."""
-    key = _hkdf(secret, api_key, CACHE_ROUTE_DOMAIN_TAG)
-    return hmac.new(key, keyed, hashlib.sha256).hexdigest()
-
-
 @dataclass(frozen=True, slots=True)
 class _Number:
-    """A JSON number as the body writes it, so that a prefix does not depend on how a language prints a float."""
+    """A JSON number as the body writes it, so that a token does not depend on how a language prints a float."""
 
     token: str
-
-
-_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
-"""A surrogate that a decoded JSON string still holds: one that ``\\u`` spelled without its pair."""
-_REPLACEMENT_CHARACTER = "\ufffd"
-
-
-def _utf8(text: str) -> bytes:
-    """``text`` in UTF-8. A lone surrogate, which a JSON string can spell and UTF-8 cannot encode, becomes the
-    replacement character."""
-    try:
-        return text.encode()
-    except UnicodeEncodeError:
-        return _LONE_SURROGATE.sub(_REPLACEMENT_CHARACTER, text).encode()
 
 
 def _length_prefixed(content: bytes) -> bytes:
@@ -533,12 +419,11 @@ def _length_prefixed(content: bytes) -> bytes:
     return len(content).to_bytes(LENGTH_PREFIX_BYTES, "big") + content
 
 
-def prefix_input(path: str, members: Mapping[str, _cachesecret.Member], text: str) -> bytes | None:
-    """The bytes that the cache prefix of a request to ``path`` is the HMAC of, and None for a request that carries
-    no prefix. ``members`` are the top-level members of the body ``text``. The input is the ``prompt_cache_key``,
-    then the tools, the system message and the first user message as ``_flattened`` renders them into one window of
-    ``PREFIX_WINDOW_BYTES``, each of the four behind its length. A member that is absent, null or nested deeper
-    than the decoder reads is missing."""
+def cache_hints(root: str, path: str, members: Mapping[str, _cachesecret.Member], text: str, size: int) -> str:
+    """The cache hints of a request to ``path`` under the root secret ``root``. ``members`` are the top-level
+    members of the body ``text``, which the caller gave as ``size`` bytes. A token is left out when the body has
+    nothing for it: a member that is absent, null or nested deeper than the decoder reads is missing."""
+    key = _cachesecret.derive(root, HINTS_INFO)
 
     def value(name: str) -> object:
         member = members.get(name)
@@ -549,23 +434,20 @@ def prefix_input(path: str, members: Mapping[str, _cachesecret.Member], text: st
         except RecursionError:
             return None
 
-    key = value(PROMPT_CACHE_KEY_FIELD)
-    if not isinstance(key, str):
-        key = ""
-    tools = value("tools")
+    def token(name: str, keyed: bytes) -> str:
+        digest = hmac.new(key, name.encode() + b"\x00" + keyed, hashlib.sha256).digest()
+        return f"; {name}={digest[:HINT_TOKEN_BYTES].hex()}"
+
+    prompt_cache_key = value(PROMPT_CACHE_KEY_FIELD)
     system: object = None
     user: object = None
-    prompt_bytes = _string_bytes(tools)
     if path.endswith(CHAT_COMPLETIONS_PATH):
         messages = value("messages")
         if isinstance(messages, list):
-            # Clients use either role for the system prompt.
-            system = _first_content(messages, ("system", "developer"))
+            system = _first_content(messages, SYSTEM_ROLES)
             user = _first_content(messages, ("user",))
-        prompt_bytes += _content_bytes(messages)
     elif path.endswith(COMPLETIONS_PATH):
         user = value("prompt")
-        prompt_bytes += _string_bytes(user)
     elif path.endswith(RESPONSES_PATH):
         system = value("instructions")
         given = value("input")
@@ -573,16 +455,17 @@ def prefix_input(path: str, members: Mapping[str, _cachesecret.Member], text: st
             user = given
         elif isinstance(given, list):
             user = _first_content(given, ("user",))
-        prompt_bytes += _string_bytes(system) + _content_bytes(given)
-    if not key and (prompt_bytes < MIN_PREFIX_PROMPT_BYTES or (tools is None and system is None and user is None)):
-        return None
-    keyed = bytearray(_length_prefixed(_utf8(key)))
-    room = PREFIX_WINDOW_BYTES
-    for covered in (tools, system, user):
-        flat = _flattened(covered, room)
-        room -= len(flat)
-        keyed += _length_prefixed(flat)
-    return bytes(keyed)
+            if system is None:
+                system = _first_content(given, SYSTEM_ROLES)
+    fields = (
+        ("k", _cachesecret.utf8(prompt_cache_key) if isinstance(prompt_cache_key, str) else b""),
+        ("t", _flattened(value("tools"), HINT_FIELD_BYTES)),
+        ("s", _flattened(system, HINT_FIELD_BYTES)),
+        ("u", _flattened(user, HINT_FIELD_BYTES)),
+        ("c", _flattened(user, sys.maxsize)),
+    )
+    tokens = "".join(token(name, keyed) for name, keyed in fields if keyed)
+    return f"{HINTS_VERSION}{token('p', b'')}{tokens}{HINTS_SIZE_MEMBER}{size}"
 
 
 def _first_content(messages: list[object], roles: tuple[str, ...]) -> object:
@@ -593,37 +476,13 @@ def _first_content(messages: list[object], roles: tuple[str, ...]) -> object:
     return None
 
 
-def _content_bytes(messages: object) -> int:
-    """``_string_bytes`` summed over the content of each message of a list, and of any other value itself."""
-    if not isinstance(messages, list):
-        return _string_bytes(messages)
-    return sum(_string_bytes(message.get("content")) for message in messages if isinstance(message, dict))
-
-
-def _string_bytes(value: object) -> int:
-    """The UTF-8 bytes of the strings reachable from ``value``, a decoded JSON value. Member names, numbers,
-    booleans and null count nothing. The values still to visit are kept on an explicit stack, so that depth never
-    consumes the call stack."""
-    total = 0
-    pending = [value]
-    while pending:
-        item = pending.pop()
-        if isinstance(item, str):
-            total += len(_utf8(item))
-        elif isinstance(item, list):
-            pending.extend(item)
-        elif isinstance(item, dict):
-            pending.extend(item.values())
-    return total
-
-
 def _flattened(value: object, room: int) -> bytes:
     """``value``, a decoded JSON value, rendered into at most ``room`` bytes that depend on nothing but the value:
     object members in the byte order of their names, and every name and scalar behind its length, so that no
     boundary can shift. A number is its token in the body, and a missing value renders as nothing. A frame is
     written only while more than its length's bytes remain, and its content is cut to the bytes that remain after
     its length, which is the length of the content kept: what lies past ``room`` changes nothing, so a prompt
-    that grows keeps its prefix."""
+    that grows keeps its token."""
     flat = bytearray()
     # Encoded names and scalars wait here as bytes, which no decoded JSON value is.
     pending = [value]
@@ -634,13 +493,15 @@ def _flattened(value: object, room: int) -> bytes:
         elif isinstance(item, bool):
             pending.append(b"true" if item else b"false")
         elif isinstance(item, str):
-            pending.append(_utf8(item))
+            pending.append(_cachesecret.utf8(item))
         elif isinstance(item, _Number):
             pending.append(item.token.encode())
         elif isinstance(item, list):
             pending.extend(reversed(item))
         elif isinstance(item, dict):
-            named = sorted(((_utf8(name), member) for name, member in item.items()), key=lambda pair: pair[0])
+            named = sorted(
+                ((_cachesecret.utf8(name), member) for name, member in item.items()), key=lambda pair: pair[0]
+            )
             for name, member in reversed(named):
                 pending.append(member)
                 pending.append(name)
@@ -666,8 +527,9 @@ class Prepared:
 
 def prepare(method: str, path: str, headers: httpx.Headers, content: bytes | None, secret: str) -> Prepared:
     """Sets ``X-Tinfoil-Model`` from a JSON body's ``model`` or a multipart upload's ``model`` field, and for an
-    eligible JSON body derives the cache salt and prefix from the secret. ``content`` is None when the body is not
-    in memory, in which case nothing is read. Raises ConfigurationError for a body that must not be routed."""
+    eligible JSON body writes the values derived from its root secret into it and sets the cache hints, ``secret``
+    being the client-level secret. ``content`` is None when the body is not in memory, in which case nothing is
+    read. Raises ConfigurationError for a body that must not be routed."""
     headers = headers.copy()
     if method.upper() != "POST" or content is None or not content:
         return Prepared(headers, None)
@@ -698,66 +560,11 @@ def prepare(method: str, path: str, headers: httpx.Headers, content: bytes | Non
             if raw.startswith('"') and json.loads(raw) != "":
                 headers[MODEL_HEADER] = json.loads(raw)
         if _cachesecret.path_eligible(method, path):
-            body = scope_cache(headers, path, scanned, text, secret)
+            root, scoped = _cachesecret.scope(text, scanned, secret)
+            if root:
+                headers[CACHE_HINTS_HEADER] = cache_hints(root, path, members, text, len(content))
+                body = scoped.encode()
     return Prepared(headers, body)
-
-
-def scope_cache(
-    headers: httpx.Headers, path: str, members: list[_cachesecret.Member], text: str, client_secret: str
-) -> bytes:
-    """The body with the secret replaced by the derived ``cache_salt``, and the headers with the derived cache
-    prefix of a request to ``path``, or without one when the request carries none. The secret is the body's
-    non-empty string ``user_cache_secret``, otherwise ``client_secret``; with
-    neither, nothing changes. The secret itself never leaves the client. Only the two members are spliced: the
-    ``user_cache_secret`` member is cut out and the ``cache_salt`` value replaced, or the member appended, so
-    every other byte the caller sent, its whitespace, key order and number spelling included, is forwarded as
-    it is."""
-    by_key = {member.key: member for member in members}
-    secret = ""
-    field = by_key.get(_cachesecret.FIELD)
-    if field is not None:
-        raw = text[field.value_start : field.value_end]
-        if raw.startswith('"'):
-            secret = json.loads(raw)
-    secret = secret or client_secret
-    if not secret:
-        return text.encode()
-    api_key = bearer_credential(headers.get("Authorization", ""))
-    salt = cache_salt(secret, api_key)
-    headers.pop(CACHE_PREFIX_HEADER, None)
-    keyed = prefix_input(path, by_key, text)
-    if keyed is not None:
-        headers[CACHE_PREFIX_HEADER] = cache_prefix(secret, api_key, keyed)
-    edits: list[tuple[int, int, str]] = []
-    if field is not None:
-        edits.append(_removal(members, members.index(field)))
-    existing = by_key.get(_cachesecret.CACHE_SALT_FIELD)
-    if existing is not None:
-        edits.append((existing.value_start, existing.value_end, json.dumps(salt)))
-    else:
-        close = text.rindex("}")
-        comma = "," if len(members) > (1 if field is not None else 0) else ""
-        edits.append((close, close, f'{comma}"{_cachesecret.CACHE_SALT_FIELD}":{json.dumps(salt)}'))
-    return _spliced(text, edits).encode()
-
-
-def _removal(members: list[_cachesecret.Member], index: int) -> tuple[int, int, str]:
-    """The span that cuts member ``index`` out of its object: the member and the comma that separates it from
-    the next one, or from the previous one when it is last."""
-    member = members[index]
-    if index + 1 < len(members):
-        return member.key_start, members[index + 1].key_start, ""
-    if index > 0:
-        return members[index - 1].value_end, member.value_end, ""
-    return member.key_start, member.value_end, ""
-
-
-def _spliced(text: str, edits: list[tuple[int, int, str]]) -> str:
-    """``text`` with each ``(start, end, replacement)`` applied. The spans do not overlap, so applying them from
-    the end keeps the earlier offsets valid."""
-    for start, end, replacement in sorted(edits, reverse=True):
-        text = text[:start] + replacement + text[end:]
-    return text
 
 
 def multipart_model(body: bytes, boundary: str) -> str:
@@ -844,65 +651,12 @@ class AsyncReplicaTransport:
         return await self.chain.handle_async_request(request)
 
 
-@dataclass(frozen=True, slots=True)
-class _Caller:
-    """Who the gateway selects replicas for: the requests for one model under one ``Authorization`` header, since
-    a gateway may serve two credentials from different replicas. The header holds a credential, so a caller holds
-    its digest, and the header itself is not kept after the request that carried it."""
-
-    model: str
-    credential: bytes
-    """The SHA-256 digest of the ``Authorization`` header, or of the empty string without one."""
-
-    @classmethod
-    def of(cls, model: str, authorization: str = "") -> _Caller:
-        """The caller of a request for ``model`` under the header ``authorization``."""
-        return cls(model, hashlib.sha256(authorization.encode()).digest())
-
-
-class _Routes:
-    """What a transport knows of a gateway that selects replicas itself: for each caller, the replicas that the
-    gateway named and that verified, oldest first."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._known: dict[_Caller, tuple[_Replica, ...]] = {}
-
-    def of(self, caller: _Caller) -> tuple[_Replica, ...]:
-        """The replicas known for ``caller``."""
-        with self._lock:
-            return self._known.get(caller, ())
-
-    def learn(self, caller: _Caller, replica: _Replica) -> None:
-        """Adds ``replica`` to the replicas known for ``caller``. A full table gives up its oldest caller's
-        replicas, and a caller's full list its oldest replica."""
-        with self._lock:
-            known = self._known.get(caller, ())
-            if replica in known:
-                return
-            if not known and len(self._known) >= MAX_CALLERS:
-                del self._known[next(iter(self._known))]
-            if len(known) >= MAX_CALLER_REPLICAS:
-                known = known[1:]
-            self._known[caller] = (*known, replica)
-
-    def forget(self, caller: _Caller, replica: _Replica) -> None:
-        """Drops ``replica`` from the replicas known for ``caller``."""
-        with self._lock:
-            self._forget(caller, replica)
-
-    def forget_everywhere(self, replica: _Replica) -> None:
-        """Drops ``replica`` from the replicas known for every caller."""
-        with self._lock:
-            for caller in [caller for caller, known in self._known.items() if replica in known]:
-                self._forget(caller, replica)
-
-    def _forget(self, caller: _Caller, replica: _Replica) -> None:
-        rest = tuple(known for known in self._known.get(caller, ()) if known != replica)
-        if rest:
-            self._known[caller] = rest
-        else:
-            self._known.pop(caller, None)
+def memory_key(model: str, hints: str) -> tuple[str, str]:
+    """What a replica is remembered under: a request's model and its cache hints cut before their last member,
+    the size of the body, which grows with a conversation, and the model alone for a request without hints. No
+    credential is part of it."""
+    kept, cut, _ = hints.rpartition(HINTS_SIZE_MEMBER)
+    return model, kept if cut else hints
 
 
 def replica_attestation_url(gateway_url: str, nonce: bytes, exclude: Sequence[str]) -> str:
@@ -919,13 +673,13 @@ def replica_attestation_url(gateway_url: str, nonce: bytes, exclude: Sequence[st
 
 
 def _replica_request(
-    gateway_url: str, model: str, authorization: str, prefix: str, nonce: bytes, exclude: Sequence[str]
+    gateway_url: str, model: str, authorization: str, hints: str, nonce: bytes, exclude: Sequence[str]
 ) -> tuple[str, dict[str, str]]:
     """The URL and the headers that ask the gateway for a replica for a request for ``model`` under the header
-    ``authorization`` with ``prefix``: what the gateway routes a request by, and the SDK identity headers. Unlike a
-    relayed attestation fetch it carries the credential, because the gateway selects among the replicas that serve
-    the credential's owner. A request that names no model is a ConfigurationError: the gateway has no replica to
-    select for it."""
+    ``authorization`` with the cache ``hints``: what the gateway routes a request by, and the SDK identity
+    headers. Unlike a relayed attestation fetch it carries the credential, because the gateway selects among the
+    replicas that serve the credential's owner. A request that names no model is a ConfigurationError: the gateway
+    has no replica to select for it."""
     if not model.strip():
         raise ConfigurationError("request names no model")
     try:
@@ -935,8 +689,8 @@ def _replica_request(
     headers = {**attestation_headers(), MODEL_HEADER: model}
     if authorization:
         headers["Authorization"] = authorization
-    if prefix:
-        headers[CACHE_PREFIX_HEADER] = prefix
+    if hints:
+        headers[CACHE_HINTS_HEADER] = hints
     return url, headers
 
 
@@ -977,20 +731,20 @@ def fetch_replica(
     gateway_url: str,
     model: str,
     authorization: str,
-    prefix: str,
+    hints: str,
     nonce: bytes,
     exclude: Sequence[str],
     *,
     timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT,
 ) -> tuple[str, CatalogEntry, bytes] | httpx.Response:
     """Asks the gateway at ``gateway_url``, a checked URL, for a replica for a request for ``model`` under the
-    header ``authorization`` with ``prefix``, leaving out the replicas labelled in ``exclude``, and returns the
+    header ``authorization`` with the cache ``hints``, leaving out the replicas labelled in ``exclude``, and returns the
     replica's label, the repository and project to verify it against, and its attestation document for ``nonce``.
     All of it is untrusted. The fetch has the bounds of an attestation fetch, except that it follows no redirect,
     since it carries the credential. An answer with a client or server error status, such as 404 for a model that
     the gateway does not serve, is the gateway's refusal to select a replica, and is returned as it is. Any other
     failure is a NetworkError, including a redirect and a missing, repeated or invalid label."""
-    url, headers = _replica_request(gateway_url, model, authorization, prefix, nonce, exclude)
+    url, headers = _replica_request(gateway_url, model, authorization, hints, nonce, exclude)
     return _selection(
         *get_bounded_answer(
             url,
@@ -1009,14 +763,14 @@ async def fetch_replica_async(
     gateway_url: str,
     model: str,
     authorization: str,
-    prefix: str,
+    hints: str,
     nonce: bytes,
     exclude: Sequence[str],
     *,
     timeout: TimeoutTypes = DEFAULT_HTTP_TIMEOUT,
 ) -> tuple[str, CatalogEntry, bytes] | httpx.Response:
     """``fetch_replica`` on the event loop."""
-    url, headers = _replica_request(gateway_url, model, authorization, prefix, nonce, exclude)
+    url, headers = _replica_request(gateway_url, model, authorization, hints, nonce, exclude)
     return _selection(
         *await get_bounded_answer_async(
             url,
@@ -1033,8 +787,7 @@ async def fetch_replica_async(
 
 class _Shared(Generic[_T]):
     """What the synchronous and asynchronous gateway transports have in common: the policy, the replica
-    transports built so far, the replicas that the gateway named for each caller, and the hosts the gateway
-    rerouted each cache prefix to.
+    transports built so far, and the replica that each request's model and cache hints are remembered with.
 
     With a caller-supplied catalog, replica transports are retained while
     the catalog lists their host.
@@ -1049,7 +802,7 @@ class _Shared(Generic[_T]):
     At most ``MAX_REPLICAS`` replica transports are retained, with or
     without a catalog, those of replicas that failed verification included:
     the transport that was used least recently is given up for a new one,
-    for every caller, as an evicted one is.
+    with every remembered entry that names its replica, as an evicted one is.
     """
 
     def __init__(
@@ -1062,7 +815,6 @@ class _Shared(Generic[_T]):
         on_verification_attempt: OnVerificationAttempt | None,
         user_cache_secret: str | None,
         timeout: TimeoutTypes,
-        gateway_selects: bool,
     ) -> None:
         self.policy = _Policy(model_pins, policy)
         self.base_url = base_url
@@ -1073,9 +825,9 @@ class _Shared(Generic[_T]):
         self.lock = threading.Lock()
         self.enclaves: OrderedDict[_Replica, _T] = OrderedDict()
         """The replica transports that are retained, from the one used least recently to the one used last."""
-        self.routes = _Routes() if gateway_selects else None
-        """What the gateway has named, and None with a caller-supplied catalog."""
-        self.rerouted: dict[str, str] = {}
+        self.memory: OrderedDict[tuple[str, str], _Replica] = OrderedDict()
+        """The replica that is remembered for each ``memory_key``, from the entry used least recently to the one
+        used last."""
         self.retained_for: Catalog | None = None
 
     def evict(self, catalog: Catalog) -> list[_T]:
@@ -1092,7 +844,7 @@ class _Shared(Generic[_T]):
     def retained(self, replica: _Replica, create: Callable[[_Replica], _T]) -> tuple[_T, list[_T]]:
         """``replica``'s transport, which ``create`` makes when none is retained, as the one used last, and the
         transports given up to retain it: at ``MAX_REPLICAS`` the replica that was used least recently is given
-        up, for every caller. The caller retires them."""
+        up, with every remembered entry that names it. The caller retires them."""
         with self.lock:
             transport = self.enclaves.get(replica)
             if transport is not None:
@@ -1103,8 +855,8 @@ class _Shared(Generic[_T]):
             while len(self.enclaves) >= MAX_REPLICAS:
                 unused, idle = self.enclaves.popitem(last=False)
                 given_up.append(idle)
-                if self.routes is not None:
-                    self.routes.forget_everywhere(unused)
+                for key in [key for key, known in self.memory.items() if known == unused]:
+                    del self.memory[key]
             self.enclaves[replica] = transport
             return transport, given_up
 
@@ -1130,17 +882,27 @@ class _Shared(Generic[_T]):
             fetch_document_async=relayed_async if asynchronous else None,
         )
 
-    def rerouted_host(self, prefix: str) -> str:
+    def remembered(self, key: tuple[str, str]) -> _Replica | None:
+        """The replica that is remembered for ``key``, which counts as a use of the entry."""
         with self.lock:
-            return self.rerouted.get(prefix, "")
+            if key in self.memory:
+                self.memory.move_to_end(key)
+            return self.memory.get(key)
 
-    def remember(self, prefix: str, host: str) -> None:
-        if not prefix:
-            return
+    def remember(self, key: tuple[str, str], replica: _Replica) -> None:
+        """Remembers ``replica`` for ``key``, in place of the replica that the key had. Past ``MAX_REMEMBERED``
+        entries the one that was used least recently is given up."""
         with self.lock:
-            if len(self.rerouted) >= MAX_REROUTED:
-                self.rerouted = {}
-            self.rerouted[prefix] = host
+            self.memory[key] = replica
+            self.memory.move_to_end(key)
+            if len(self.memory) > MAX_REMEMBERED:
+                self.memory.popitem(last=False)
+
+    def forget(self, key: tuple[str, str], replica: _Replica) -> None:
+        """Drops the entry of ``key`` while it names ``replica``."""
+        with self.lock:
+            if self.memory.get(key) == replica:
+                del self.memory[key]
 
     def resolve(self, model: str, catalog: Catalog) -> tuple[tuple[str, ...], _Replica]:
         return self.policy.resolve(model, catalog)
@@ -1150,16 +912,6 @@ class _Shared(Generic[_T]):
         policy that ``entry``, the gateway's answer, resolves to."""
         _, replica = self.policy.resolve(model, {model: entry})
         return replace(replica, host=label)
-
-    def known(self, caller: _Caller, prefix: str) -> list[_Replica]:
-        """The replicas that the gateway has named for ``caller``, in the order that a request with ``prefix``
-        tries them: by their labels' order. Replicas that share a label, which the gateway named with different
-        entries, are each tried once, under their own entry."""
-        assert self.routes is not None
-        replicas = self.routes.of(caller)
-        labels = tuple(dict.fromkeys(replica.host for replica in replicas))
-        order = {label: place for place, label in enumerate(rank(labels, prefix, self.rerouted_host(prefix)))}
-        return sorted(replicas, key=lambda replica: order[replica.host])
 
     def replicas(self) -> list[ReplicaVerification]:
         """One entry for each retained replica that has been tried, failed replicas included, holding its current
@@ -1219,6 +971,17 @@ def _prepared_request(request: httpx.Request, prepared: Prepared) -> httpx.Reque
     )
 
 
+def _in_turn(hosts: tuple[str, ...], remembered: _Replica | None) -> list[str]:
+    """``hosts`` in a random order, so that the requests that no replica is remembered for spread over them,
+    behind the host of ``remembered`` when it is one of them."""
+    ordered = list(hosts)
+    secrets.SystemRandom().shuffle(ordered)
+    if remembered is not None and remembered.host in ordered:
+        ordered.remove(remembered.host)
+        ordered.insert(0, remembered.host)
+    return ordered
+
+
 def _reroute_failure(err: TinfoilError, host: str) -> TinfoilError:
     failure = type(err)(f"following gateway route to enclave {host}: {err.message}")
     failure.__cause__ = err
@@ -1240,10 +1003,12 @@ def _has_body(request: httpx.Request) -> bool:
 
 
 class GatewayTransport(httpx.BaseTransport):
-    """Seals each request to a verified replica of the model it names. Cache prefixes keep conversations on the
-    same replica across requests. ``catalog``, when set, is read on every request, and the transport selects each
-    request's replica among its hosts. With None the gateway selects: the transport asks it for a replica when it
-    knows none for a request. A request for the model list is sent to the gateway as it is."""
+    """Seals each request to a verified replica of the model it names. It remembers the replica of a request by
+    the request's model and cache hints, which keeps a conversation on one replica across requests. ``catalog``,
+    when set, is read on every request, and a request that the transport remembers no replica for takes one of
+    the entry's hosts, the first that verifies of a random order. With None the gateway selects: the transport
+    asks it for a replica when it remembers none for a request. A request for the model list is sent to the
+    gateway as it is."""
 
     def __init__(
         self,
@@ -1267,7 +1032,6 @@ class GatewayTransport(httpx.BaseTransport):
             on_verification_attempt=on_verification_attempt,
             user_cache_secret=user_cache_secret,
             timeout=timeout,
-            gateway_selects=catalog is None,
         )
         self._supplied = catalog
         self._unsealed: httpx.BaseTransport | None = None
@@ -1294,8 +1058,9 @@ class GatewayTransport(httpx.BaseTransport):
         self, model: str, *, timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT
     ) -> VerificationReport:
         """The report of a valid verification of a replica serving ``model``. With a catalog, replicas are tried
-        in a fixed order for the model, so repeated calls verify the same replica while it stays valid. When the
-        gateway selects, the replica is one that it gives a caller without a credential."""
+        in the order of the model's entry, so repeated calls verify the same replica while it stays valid. When the
+        gateway selects, the replica is the one remembered for the model alone, which the gateway gives a request
+        without a credential or cache hints."""
         return self._verify_model(model, timeout, force=False)
 
     def reverify(
@@ -1314,12 +1079,10 @@ class GatewayTransport(httpx.BaseTransport):
     def _verify_model(self, model: str, timeout: TimeoutTypes | UseClientDefault, *, force: bool) -> VerificationReport:
         self._check_open()
         failure: TinfoilError | None = None
-        routes = self._shared.routes
-        if routes is not None:
-            # No request, so no caller: a replica that the gateway gives a caller without a credential.
-            caller = _Caller.of(model)
+        if self._supplied is None:
+            # No request, so no credential and no cache hints: the replica remembered for the model alone.
             for _ in range(MAX_PICK_ATTEMPTS):
-                candidate = self._candidate(caller, "", "", timeout)
+                candidate = self._candidate(model, "", "", timeout)
                 if isinstance(candidate, httpx.Response):
                     raise _unselected(candidate, model)
                 replica, selected = candidate
@@ -1333,11 +1096,11 @@ class GatewayTransport(httpx.BaseTransport):
                     if selected.keyed.current_verification() is not None:
                         raise
                     failure = err
-                    routes.forget(caller, replica)
+                    self._shared.forget(memory_key(model, ""), replica)
             assert failure is not None
             raise failure
         hosts, replica = self._shared.resolve(model, self.catalog())
-        for host in rank(hosts, model, ""):
+        for host in hosts:
             transport: ReplicaTransport | None = None
             try:
                 transport = self._transport(replace(replica, host=host))
@@ -1363,11 +1126,10 @@ class GatewayTransport(httpx.BaseTransport):
         content = _buffered(request)
         prepared = prepare(request.method, request.url.path, request.headers, content, self._shared.secret)
         request = _prepared_request(request, prepared)
-        authorization = request.headers.get("Authorization", "")
-        caller = _Caller.of(request.headers.get(MODEL_HEADER, ""), authorization)
+        model = request.headers.get(MODEL_HEADER, "")
+        hints = request.headers.get(CACHE_HINTS_HEADER, "")
         can_replay = replayable(request)
-        prefix = request.headers.get(CACHE_PREFIX_HEADER, "")
-        candidate = self._candidate(caller, authorization, prefix, USE_CLIENT_DEFAULT)
+        candidate = self._candidate(model, request.headers.get("Authorization", ""), hints, USE_CLIENT_DEFAULT)
         if isinstance(candidate, httpx.Response):
             return candidate
         replica, transport = candidate
@@ -1388,9 +1150,7 @@ class GatewayTransport(httpx.BaseTransport):
                 transport = self._verified(replica, USE_CLIENT_DEFAULT)[0]
             except TinfoilError as err:
                 raise _reroute_failure(err, routed) from err
-            self._shared.remember(prefix, routed)
-            if self._shared.routes is not None:
-                self._shared.routes.learn(caller, replica)
+            self._shared.remember(memory_key(model, hints), replica)
 
     def close(self) -> None:
         with self._shared.lock:
@@ -1441,44 +1201,48 @@ class GatewayTransport(httpx.BaseTransport):
         return transport, transport.keyed.ensure_verified(timeout=timeout)
 
     def _candidate(
-        self, caller: _Caller, authorization: str, prefix: str, timeout: TimeoutTypes | UseClientDefault
+        self, model: str, authorization: str, hints: str, timeout: TimeoutTypes | UseClientDefault
     ) -> tuple[_Replica, ReplicaTransport] | httpx.Response:
-        """A verified replica for ``caller``'s request with ``prefix``, and the replica's transport. From a
-        catalog it is the first of the model's hosts, in the prefix's order, that verifies. When the gateway
-        selects, it is the first that verifies of the replicas that the gateway has named for ``caller``, in the
-        same order, and with none of those the replica that the gateway selects, which it is asked for with
-        ``authorization``, the request's header. A replica of the caller's that
-        no longer verifies is forgotten for that caller. When the gateway refuses to select a replica, its answer
-        is returned in place of one."""
-        routes = self._shared.routes
-        if routes is None:
-            hosts, replica = self._shared.resolve(caller.model, self.catalog())
+        """A verified replica for a request for ``model`` with the cache ``hints``, and the replica's transport:
+        the replica that is remembered for the request, while it verifies. Otherwise it is, from a catalog, the
+        first that verifies of the hosts of the model's entry in a random order, and when the gateway selects, the
+        replica that the gateway is asked for with ``authorization``, the request's header; that replica is then
+        remembered for the request. When the gateway refuses to select a replica, its answer is returned in place
+        of one."""
+        key = memory_key(model, hints)
+        remembered = self._shared.remembered(key)
+        if self._supplied is not None:
+            hosts, replica = self._shared.resolve(model, self.catalog())
             failure: TinfoilError | None = None
-            for host in rank(hosts, prefix, self._shared.rerouted_host(prefix)):
+            for host in _in_turn(hosts, remembered):
                 replica = replace(replica, host=host)
                 try:
-                    return replica, self._verified(replica, timeout)[0]
+                    transport = self._verified(replica, timeout)[0]
                 except TinfoilError as err:
                     failure = err
+                    continue
+                self._shared.remember(key, replica)
+                return replica, transport
             assert failure is not None
             raise failure
-        for replica in self._shared.known(caller, prefix):
+        if remembered is not None:
             try:
-                return replica, self._verified(replica, timeout)[0]
+                return remembered, self._verified(remembered, timeout)[0]
             except TinfoilError:
-                routes.forget(caller, replica)
-        return self._picked(caller, authorization, prefix, timeout)
+                self._shared.forget(key, remembered)
+        picked = self._picked(model, authorization, hints, timeout)
+        if not isinstance(picked, httpx.Response):
+            self._shared.remember(key, picked[0])
+        return picked
 
     def _picked(
-        self, caller: _Caller, authorization: str, prefix: str, timeout: TimeoutTypes | UseClientDefault
+        self, model: str, authorization: str, hints: str, timeout: TimeoutTypes | UseClientDefault
     ) -> tuple[_Replica, ReplicaTransport] | httpx.Response:
-        """Asks the gateway for a replica for ``caller``'s request with ``prefix`` and returns it once its
-        attestation document, which comes with the answer, verifies under the policy resolved for the model. A
+        """Asks the gateway for a replica for a request for ``model`` with the cache ``hints`` and returns it once
+        its attestation document, which comes with the answer, verifies under the policy resolved for the model. A
         replica that fails is left out of the next answer, up to ``MAX_PICK_ATTEMPTS`` answers. An answer that
         refuses to select a replica is returned as it is, unless a replica has failed before it: a refusal does
         not replace that failure, which is raised."""
-        routes = self._shared.routes
-        assert routes is not None
         fetch_timeout = self._shared.timeout if isinstance(timeout, UseClientDefault) else timeout
         exclude: list[str] = []
         failure: TinfoilError | None = None
@@ -1486,23 +1250,22 @@ class GatewayTransport(httpx.BaseTransport):
             self._check_open()
             nonce = random_nonce()
             answer = fetch_replica(
-                self._shared.base_url, caller.model, authorization, prefix, nonce, exclude, timeout=fetch_timeout
+                self._shared.base_url, model, authorization, hints, nonce, exclude, timeout=fetch_timeout
             )
             if isinstance(answer, httpx.Response):
                 if failure is not None:
                     raise failure
                 return answer
             label, entry, document = answer
-            replica = self._shared.named(caller.model, label, entry)
+            replica = self._shared.named(model, label, entry)
             transport = self._transport(replica)
             try:
-                # A replica that another caller's requests verified needs no more.
+                # A replica that another request verified needs no more.
                 transport.keyed.ensure_verified_with(document, nonce, timeout=timeout)
             except TinfoilError as err:
                 failure = err
                 exclude.append(label)
                 continue
-            routes.learn(caller, replica)
             return replica, transport
         assert failure is not None
         raise failure
@@ -1533,7 +1296,6 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
             on_verification_attempt=on_verification_attempt,
             user_cache_secret=user_cache_secret,
             timeout=timeout,
-            gateway_selects=catalog is None,
         )
         self._supplied = catalog
         self._unsealed: httpx.AsyncBaseTransport | None = None
@@ -1569,11 +1331,9 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
     async def _verify_model(self, model: str, *, force: bool) -> VerificationReport:
         self._check_open()
         failure: TinfoilError | None = None
-        routes = self._shared.routes
-        if routes is not None:
-            caller = _Caller.of(model)
+        if self._supplied is None:
             for _ in range(MAX_PICK_ATTEMPTS):
-                candidate = await self._candidate(caller, "", "")
+                candidate = await self._candidate(model, "", "")
                 if isinstance(candidate, httpx.Response):
                     raise _unselected(candidate, model)
                 replica, selected = candidate
@@ -1585,11 +1345,11 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
                     if selected.keyed.current_verification() is not None:
                         raise
                     failure = err
-                    routes.forget(caller, replica)
+                    self._shared.forget(memory_key(model, ""), replica)
             assert failure is not None
             raise failure
         hosts, replica = self._shared.resolve(model, await self.catalog())
-        for host in rank(hosts, model, ""):
+        for host in hosts:
             transport: AsyncReplicaTransport | None = None
             try:
                 transport = await self._transport(replace(replica, host=host))
@@ -1611,11 +1371,10 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
         content = await _buffered_async(request)
         prepared = prepare(request.method, request.url.path, request.headers, content, self._shared.secret)
         request = _prepared_request(request, prepared)
-        authorization = request.headers.get("Authorization", "")
-        caller = _Caller.of(request.headers.get(MODEL_HEADER, ""), authorization)
+        model = request.headers.get(MODEL_HEADER, "")
+        hints = request.headers.get(CACHE_HINTS_HEADER, "")
         can_replay = replayable(request)
-        prefix = request.headers.get(CACHE_PREFIX_HEADER, "")
-        candidate = await self._candidate(caller, authorization, prefix)
+        candidate = await self._candidate(model, request.headers.get("Authorization", ""), hints)
         if isinstance(candidate, httpx.Response):
             return candidate
         replica, transport = candidate
@@ -1636,9 +1395,7 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
                 transport = (await self._verified(replica))[0]
             except TinfoilError as err:
                 raise _reroute_failure(err, routed) from err
-            self._shared.remember(prefix, routed)
-            if self._shared.routes is not None:
-                self._shared.routes.learn(caller, replica)
+            self._shared.remember(memory_key(model, hints), replica)
 
     async def aclose(self) -> None:
         self._closed = True
@@ -1681,48 +1438,53 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
         return transport, await transport.keyed.ensure_verified()
 
     async def _candidate(
-        self, caller: _Caller, authorization: str, prefix: str
+        self, model: str, authorization: str, hints: str
     ) -> tuple[_Replica, AsyncReplicaTransport] | httpx.Response:
         """``GatewayTransport._candidate`` on the event loop."""
-        routes = self._shared.routes
-        if routes is None:
-            hosts, replica = self._shared.resolve(caller.model, await self.catalog())
+        key = memory_key(model, hints)
+        remembered = self._shared.remembered(key)
+        if self._supplied is not None:
+            hosts, replica = self._shared.resolve(model, await self.catalog())
             failure: TinfoilError | None = None
-            for host in rank(hosts, prefix, self._shared.rerouted_host(prefix)):
+            for host in _in_turn(hosts, remembered):
                 replica = replace(replica, host=host)
                 try:
-                    return replica, (await self._verified(replica))[0]
+                    transport = (await self._verified(replica))[0]
                 except TinfoilError as err:
                     failure = err
+                    continue
+                self._shared.remember(key, replica)
+                return replica, transport
             assert failure is not None
             raise failure
-        for replica in self._shared.known(caller, prefix):
+        if remembered is not None:
             try:
-                return replica, (await self._verified(replica))[0]
+                return remembered, (await self._verified(remembered))[0]
             except TinfoilError:
-                routes.forget(caller, replica)
-        return await self._picked(caller, authorization, prefix)
+                self._shared.forget(key, remembered)
+        picked = await self._picked(model, authorization, hints)
+        if not isinstance(picked, httpx.Response):
+            self._shared.remember(key, picked[0])
+        return picked
 
     async def _picked(
-        self, caller: _Caller, authorization: str, prefix: str
+        self, model: str, authorization: str, hints: str
     ) -> tuple[_Replica, AsyncReplicaTransport] | httpx.Response:
         """``GatewayTransport._picked`` on the event loop."""
-        routes = self._shared.routes
-        assert routes is not None
         exclude: list[str] = []
         failure: TinfoilError | None = None
         for _ in range(MAX_PICK_ATTEMPTS):
             self._check_open()
             nonce = random_nonce()
             answer = await fetch_replica_async(
-                self._shared.base_url, caller.model, authorization, prefix, nonce, exclude, timeout=self._shared.timeout
+                self._shared.base_url, model, authorization, hints, nonce, exclude, timeout=self._shared.timeout
             )
             if isinstance(answer, httpx.Response):
                 if failure is not None:
                     raise failure
                 return answer
             label, entry, document = answer
-            replica = self._shared.named(caller.model, label, entry)
+            replica = self._shared.named(model, label, entry)
             transport = await self._transport(replica)
             try:
                 await transport.keyed.ensure_verified_with(document, nonce)
@@ -1730,7 +1492,6 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
                 failure = err
                 exclude.append(label)
                 continue
-            routes.learn(caller, replica)
             return replica, transport
         assert failure is not None
         raise failure
@@ -1800,7 +1561,7 @@ def _check_multipart_size(size: int) -> None:
 
 
 __all__ = [
-    "CACHE_PREFIX_HEADER",
+    "CACHE_HINTS_HEADER",
     "DEFAULT_GATEWAY_URL",
     "MODEL_HEADER",
     "SEAL_HEADER",
@@ -1810,10 +1571,7 @@ __all__ = [
     "GatewayTransport",
     "ModelPin",
     "ReplicaVerification",
-    "bearer_credential",
-    "cache_identity",
-    "cache_prefix",
-    "cache_salt",
+    "cache_hints",
     "fetch_catalog",
     "fetch_catalog_async",
     "fetch_replica",
@@ -1821,9 +1579,6 @@ __all__ = [
     "lists_models",
     "multipart_model",
     "parse_catalog",
-    "prefix_input",
     "prepare",
-    "rank",
     "replica_attestation_url",
-    "scope_cache",
 ]

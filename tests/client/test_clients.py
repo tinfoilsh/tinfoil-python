@@ -24,6 +24,8 @@ from ehbp.protocol import ENCAPSULATED_KEY_HEADER, KEYS_MEDIA_TYPE, KEYS_PATH
 
 from tests import document_builder
 from tests.client.helpers import (
+    SPEC_MEMBERS,
+    SPEC_SECRET,
     EHBPServer,
     facts_of,
     last_error,
@@ -47,7 +49,7 @@ from tinfoil._clients import (
 from tinfoil._ehbp import NO_HYBRID_KEM
 from tinfoil._errors import AttestationError, ConfigurationError, NetworkError, TinfoilError
 from tinfoil._gateway import (
-    CACHE_PREFIX_HEADER,
+    CACHE_HINTS_HEADER,
     MAX_PICK_ATTEMPTS,
     MODEL_HEADER,
     PROJECT_HEADER,
@@ -57,7 +59,6 @@ from tinfoil._gateway import (
     CatalogEntry,
     ModelPin,
     ReplicaVerification,
-    rank,
 )
 from tinfoil._keys import is_key_rejection
 from tinfoil._tls import PinnedTransport
@@ -946,21 +947,22 @@ def paths(network: Network) -> list[str]:
 class TestGatewaySelects:
     """A gateway client without a catalog: the gateway selects a caller's replica, and the client verifies it."""
 
-    def test_a_caller_without_a_replica_asks_the_gateway_for_one(self, network: Network) -> None:
+    def test_a_request_without_a_remembered_replica_asks_the_gateway_for_one(self, network: Network) -> None:
         network.replicas = ["replica-1"]
         network.serve("replica-1")
         network.handler = network.ehbp.handle
-        client = GatewayHTTPClient(model_pins=PINS, url="https://gateway.example/", user_cache_secret="s")
+        client = GatewayHTTPClient(model_pins=PINS, url="https://gateway.example/", user_cache_secret=SPEC_SECRET)
         reply = client.http_client.post(CHAT, json=KEYED, headers={"Authorization": "Bearer one"})
         assert reply.content.startswith(b"echo:")
         asked, sealed = network.requests
         assert asked.url.path == REPLICA_ATTESTATION_PATH
         assert list(asked.url.params.keys()) == ["nonce"]
-        prefix = sealed.headers[CACHE_PREFIX_HEADER]
-        assert (asked.headers[MODEL_HEADER], asked.headers["Authorization"], asked.headers[CACHE_PREFIX_HEADER]) == (
+        hints = sealed.headers[CACHE_HINTS_HEADER]
+        assert hints.startswith("v=1; p=2887dac03c29918ecc3f73d87cbdcb32; k="), "the specification's partition token"
+        assert (asked.headers[MODEL_HEADER], asked.headers["Authorization"], asked.headers[CACHE_HINTS_HEADER]) == (
             "m",
             "Bearer one",
-            prefix,
+            hints,
         )
         assert network.nonces == [bytes.fromhex(asked.url.params["nonce"])], (
             "the answer's document is verified as one fetched for the request's nonce"
@@ -970,24 +972,52 @@ class TestGatewaySelects:
         assert sealed.headers[SEAL_HEADER] == "replica-1"
         assert sealed.headers[ENCLAVE_URL_HEADER] == "https://replica-1"
         assert ENCAPSULATED_KEY_HEADER in sealed.headers
-        assert json.loads(network.ehbp.plaintexts[-1])["model"] == "m", "the replica's key opens the body"
+        assert json.loads(network.ehbp.plaintexts[-1]) == {**KEYED, **SPEC_MEMBERS}, (
+            "the replica's key opens the body, which carries the values derived from the secret"
+        )
         assert network.hosts() == ["gateway.example"] * 2, "the label is never resolved or connected to"
 
-        for later in (KEYED, {**KEYED, "prompt_cache_key": "another"}, {"model": "m", "messages": []}):
-            client.http_client.post(CHAT, json=later, headers={"Authorization": "Bearer one"})
-        assert paths(network) == ["/v1/chat/completions"] * 3, "the gateway is not asked to select again"
+        later = {**KEYED, "messages": [*KEYED["messages"], {"role": "assistant", "content": "hi"}]}
+        for authorization in ("Bearer one", "Bearer two"):
+            client.http_client.post(CHAT, json=later, headers={"Authorization": authorization})
+        grown = network.requests[0].headers[CACHE_HINTS_HEADER]
+        assert grown != hints
+        assert grown.partition("; n=")[0] == hints.partition("; n=")[0]
+        assert paths(network) == ["/v1/chat/completions"] * 2, (
+            "a later turn, whose hints differ only in the size, goes to the remembered replica under any credential"
+        )
 
-        client.http_client.post(CHAT, json=KEYED, headers={"Authorization": "Bearer two"})
-        assert network.requests[0].headers["Authorization"] == "Bearer two"
-        assert paths(network) == [REPLICA_ATTESTATION_PATH, "/v1/chat/completions"], "a credential has its own replicas"
+        for other in ({**KEYED, "prompt_cache_key": "another"}, {"model": "m", "messages": []}):
+            client.http_client.post(CHAT, json=other, headers={"Authorization": "Bearer one"})
+            assert network.requests[0].headers[CACHE_HINTS_HEADER] == network.requests[1].headers[CACHE_HINTS_HEADER]
+            assert paths(network) == [REPLICA_ATTESTATION_PATH, "/v1/chat/completions"], "other hints ask the gateway"
         assert len(network.pins) == 1, "a replica that is already verified is not verified again"
 
-        client.http_client.post(CHAT, json={"model": "m", "messages": []})
+        client.http_client.post("https://gateway.example/v1/embeddings", json={"model": "m", "input": "x"})
         asked = network.requests[0]
         assert asked.url.path == REPLICA_ATTESTATION_PATH
-        for name in ("Authorization", CACHE_PREFIX_HEADER):
-            assert name not in asked.headers, "a request without a credential or a prefix asks without them"
+        for name in ("Authorization", CACHE_HINTS_HEADER):
+            assert name not in asked.headers, "a request without a credential or hints asks without them"
+        client.http_client.post("https://gateway.example/v1/embeddings", json={"model": "m", "input": "y"})
+        assert paths(network)[2:] == ["/v1/embeddings"], "and is remembered by its model alone"
         assert [(v.host, v.models) for v in client.replicas()] == [("replica-1", ("m",))]
+        client.close()
+
+    def test_remembers_a_bounded_number_of_requests(self, network: Network, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(_gateway, "MAX_REMEMBERED", 2)
+        network.replicas = ["replica-1"]
+        network.serve("replica-1")
+        network.handler = network.ehbp.handle
+        client = GatewayHTTPClient(model_pins=PINS, url="https://gateway.example/", user_cache_secret="s")
+
+        def asks(key: str) -> bool:
+            """Whether a request with the ``prompt_cache_key`` ``key`` asks the gateway for a replica."""
+            client.http_client.post(CHAT, json={**KEYED, "prompt_cache_key": key})
+            return paths(network)[0] == REPLICA_ATTESTATION_PATH
+
+        assert [asks(key) for key in ("a", "b", "a", "c")] == [True, True, False, True]
+        assert not asks("a"), "an entry that was used since is kept"
+        assert asks("b"), "and the one that was used least recently was given up for the new one"
         client.close()
 
     def test_a_replica_that_fails_verification_is_excluded(self, network: Network) -> None:
@@ -1018,7 +1048,7 @@ class TestGatewaySelects:
         assert paths(network) == [REPLICA_ATTESTATION_PATH] * MAX_PICK_ATTEMPTS, "the gateway is asked a bounded number"
         client.close()
 
-    def test_a_seal_redirect_joins_the_callers_replicas(self, network: Network) -> None:
+    def test_a_seal_redirect_replaces_the_remembered_replica(self, network: Network) -> None:
         network.replicas = ["replica-1"]
         network.serve("replica-1")
         network.serve("replica-2")
@@ -1041,9 +1071,9 @@ class TestGatewaySelects:
         assert (first.headers[SEAL_HEADER], second.headers[SEAL_HEADER]) == ("replica-1", "replica-2")
         assert str(second.url) == CHAT, "the re-sealed request goes to the same URL"
 
-        client.http_client.post(CHAT, json=KEYED, headers=headers)
+        client.http_client.post(CHAT, json={**KEYED, "temperature": 0.5}, headers={"Authorization": "Bearer two"})
         [direct] = network.requests
-        assert direct.headers[SEAL_HEADER] == "replica-2", "later requests with the prefix seal there directly"
+        assert direct.headers[SEAL_HEADER] == "replica-2", "later requests with these hints seal there directly"
         assert [v.host for v in client.replicas()] == ["replica-1", "replica-2"]
         client.close()
 
@@ -1107,7 +1137,7 @@ class TestGatewaySelects:
             assert reply.elapsed >= timedelta(0), "the response is complete, as one that a connection returned"
         for asked in network.requests:
             assert (asked.headers[MODEL_HEADER], asked.headers["Authorization"]) == ("absent", "Bearer one")
-            assert asked.headers[CACHE_PREFIX_HEADER]
+            assert asked.headers[CACHE_HINTS_HEADER]
         assert paths(network) == [REPLICA_ATTESTATION_PATH] * 2, "nothing is sealed, and no replica is contacted"
         assert network.pins == [], "nothing is verified"
         assert client.replicas() == [] == async_client.replicas()
@@ -1244,10 +1274,16 @@ class TestGatewaySelects:
         assert paths(network) == [REPLICA_ATTESTATION_PATH, sealed, ATTESTATION_PATH, sealed]
 
         moved = False
+        client.http_client.post(CHAT, json=KEYED, headers=headers)
+        assert paths(network) == [sealed], "the request is remembered with the replica that it was moved to"
         client.http_client.post(CHAT, json={**KEYED, "prompt_cache_key": "another"}, headers=headers)
-        assert paths(network) == [sealed], "the replica given up is gone from its caller, which keeps the other"
-        assert network.requests == []
-        assert len(network.pins) == 2
+        assert paths(network) == [REPLICA_ATTESTATION_PATH, sealed], "other hints ask the gateway"
+        assert [v.host for v in client.replicas()] == ["replica-1"], "whose replica takes the place of the one kept"
+        client.http_client.post(CHAT, json=KEYED, headers=headers)
+        assert paths(network) == [REPLICA_ATTESTATION_PATH, sealed], (
+            "a replica is given up with the entry that names it, so its request asks the gateway again"
+        )
+        assert len(network.pins) == 3, "and a replica that was given up is verified again"
         client.close()
 
     @pytest.mark.parametrize("location", ["http://gateway.example/v1/models", "https://elsewhere.example/v1/models"])
@@ -1295,7 +1331,7 @@ async def test_async_gateway_selects(network: Network) -> None:
     assert "exclude" not in first.url.params
     assert second.url.params["exclude"] == "bad"
     assert (second.headers[MODEL_HEADER], second.headers["Authorization"]) == ("m", "Bearer one")
-    assert second.headers[CACHE_PREFIX_HEADER] == sealed.headers[CACHE_PREFIX_HEADER]
+    assert second.headers[CACHE_HINTS_HEADER] == sealed.headers[CACHE_HINTS_HEADER]
     assert network.nonces[-1] == bytes.fromhex(second.url.params["nonce"])
     assert sealed.headers[SEAL_HEADER] == "replica-1"
 
@@ -1599,7 +1635,7 @@ class TestVerificationReports:
             user_cache_secret="s",
             on_verification_attempt=attempts,
         )
-        order = list(rank(("a.example", "b.example"), "m", ""))
+        order = ["a.example", "b.example"]
         good = network.serve(order[1])
         assert facts_of(client.ensure_verified("m")) is good
         entries_by_host = {entry.host: entry for entry in client.replicas()}
@@ -1788,7 +1824,7 @@ class TestGatewayReverify:
             "m": CatalogEntry(project="tinfoil-inference/m", hosts=self.HOSTS),
             "other": CatalogEntry("tinfoilsh/o", ("o",)),
         }
-        order = list(rank(self.HOSTS, "m", ""))
+        order = list(self.HOSTS)
         for host in order:
             network.serve(host, tag=f"{host}#1")
         client = GatewayHTTPClient(
@@ -1872,7 +1908,7 @@ class TestGatewayReverify:
 async def test_async_gateway_reverify(network: Network) -> None:
     hosts = ("a.example", "b.example")
     entries: Catalog = {"m": CatalogEntry(project="tinfoil-inference/m", hosts=hosts)}
-    order = list(rank(hosts, "m", ""))
+    order = list(hosts)
     for host in order:
         network.serve(host, tag=f"{host}#1")
     gateway = await AsyncGatewayHTTPClient.create(
@@ -1975,7 +2011,7 @@ class TestReportHost:
 
     def test_a_gateways_reports_name_each_replica(self, network: Network) -> None:
         entries: Catalog = {"m": CatalogEntry(project="tinfoil-inference/m", hosts=("a.example", "b.example"))}
-        order = list(rank(("a.example", "b.example"), "m", ""))
+        order = ["a.example", "b.example"]
         network.documents[order[0]] = AttestationError("document fails verification")
         network.serve(order[1])
         client = GatewayHTTPClient(

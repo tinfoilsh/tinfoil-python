@@ -578,7 +578,8 @@ class GatewayHTTPClient:
     ``user_cache_secret`` empty selects the random
     secret that is generated once per process, as on ``RouterHTTPClient``,
     whose constructor fails the same way when that secret can't be generated;
-    the gateway sees a cache prefix keyed on it, never the secret. ``url``
+    the body carries the values derived from it as a router client's does,
+    and the gateway sees cache hints keyed on it, never the secret. ``url``
     is the gateway's URL: its origin, or the URL that it is mounted under,
     exposed as ``base_url`` with a trailing slash; None selects Tinfoil's
     gateway, ``https://inference-gateway.tinfoil.sh/``. Its path, if any, is
@@ -588,23 +589,28 @@ class GatewayHTTPClient:
     ``https://gateway.example/tinfoil`` sends chat completions to
     ``https://gateway.example/tinfoil/v1/chat/completions``. It must use
     HTTPS, and a URL with user information, a query or a fragment is a
-    ConfigurationError. ``catalog``, when set, is read on every request and
-    must return an immutable mapping: the client selects each request's
-    replica among the hosts that it lists. With None the gateway selects.
-    The client asks it for a replica, which comes with its attestation,
-    when it knows none for a request, and then uses the replicas that the
-    gateway names.
+    ConfigurationError. The client remembers one replica for each model and
+    cache hints, whatever the credential, so that a conversation stays on
+    one replica. ``catalog``, when set, is read on every request and
+    must return an immutable mapping: a request that no replica is
+    remembered for takes a host of the model's entry, the first that
+    verifies of a random order, so that requests spread over the hosts.
+    With None the gateway selects. The client asks it for a replica, which
+    comes with its attestation, when it remembers none for a request. A
+    replica that the gateway moves a request to takes the place of the one
+    remembered for it.
 
     The options are copied and checked, and the constructor does no network
-    I/O: a model's replica is selected and verified on the model's first
-    request, so an unreachable gateway fails there, and pins may name models
+    I/O: a replica is selected and verified on the first request that needs
+    one, so an unreachable gateway fails there, and pins may name models
     that the gateway does not serve. A request for the model list, such as
     an ``OpenAIClient``'s, is sent to the gateway as it is and answered by
     it. With a ``catalog``, a verified replica's transport is kept while the
     catalog lists its host; when a changed catalog no longer does, the
     transport takes no new requests and closes once its responses in flight
     are done. The client keeps at most 256 replicas, and gives up the one
-    that it used least recently for another in the same way.
+    that it used least recently for another in the same way. It remembers
+    the replica of at most 1024 requests.
 
     Experimental: the gateway route is new, and this API may change or be
     removed in a later release.
@@ -664,8 +670,9 @@ class GatewayHTTPClient:
         self, model: str, *, timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT
     ) -> VerificationReport:
         """The report of a verification that is valid now of a replica serving ``model``, verifying replicas only
-        if needed. Without a ``catalog``, the replica is one that the gateway selects for a request without a
-        credential; a gateway that answers that it does not serve ``model``, with 404, is a ConfigurationError,
+        if needed. Without a ``catalog``, the replica is the one remembered for the model alone, which the gateway
+        selects for a request without a credential or cache hints; a gateway that answers that it does not serve
+        ``model``, with 404, is a ConfigurationError,
         and one that refuses with any other error status a NetworkError.
         ``timeout`` bounds each network operation of the attestation fetches that the call makes:
         ``httpx.USE_CLIENT_DEFAULT``, the default, selects the client's own, None disables the timeout, and each
