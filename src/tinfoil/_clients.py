@@ -590,8 +590,9 @@ class GatewayHTTPClient:
     ``https://gateway.example/tinfoil/v1/chat/completions``. It must use
     HTTPS, and a URL with user information, a query or a fragment is a
     ConfigurationError. The client remembers one replica for each model and
-    cache hints, whatever the credential, so that a conversation stays on
-    one replica. ``catalog``, when set, is read on every request and
+    cache hints, without the size of the body and whatever the credential,
+    so that a conversation stays on one replica as it grows. ``catalog``,
+    when set, is read on every request and
     must return an immutable mapping: a request that no replica is
     remembered for takes a host of the model's entry, the first that
     verifies of a random order, so that requests spread over the hosts.

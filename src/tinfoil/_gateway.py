@@ -802,7 +802,8 @@ class _Shared(Generic[_T]):
     At most ``MAX_REPLICAS`` replica transports are retained, with or
     without a catalog, those of replicas that failed verification included:
     the transport that was used least recently is given up for a new one,
-    with every remembered entry that names its replica, as an evicted one is.
+    as an evicted one is, and every remembered entry that names its replica
+    is dropped with it.
     """
 
     def __init__(
