@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.client.helpers import SPEC_MEMBERS, SPEC_SECRET, cache_members
 from tinfoil import _cachesecret
 from tinfoil._cachesecret import inject, path_eligible, resolve, scan_object
 
@@ -151,25 +152,52 @@ class TestInjection:
         for bad in ("[]", "{", '{"a"}', '{"a":1,}', '{"a":1} x', '{"a":NaN}', "{1:2}", ""):
             assert scan_object(bad) is None, bad
 
+    def test_inject_writes_the_specifications_values(self) -> None:
+        injected = inject(b'{"model":"m"}', SPEC_SECRET)
+        assert injected is not None
+        assert json.loads(injected) == {"model": "m", **SPEC_MEMBERS}
+        assert SPEC_SECRET.encode() not in injected, "the root secret never leaves the client"
+        assert cache_members(SPEC_SECRET) == SPEC_MEMBERS, "the tests derive as the specification does"
+        other = inject(b'{"model":"m"}', "another-secret")
+        assert other is not None
+        assert not set(json.loads(other).values()) & set(SPEC_MEMBERS.values()), "another secret gives other values"
+
     def test_inject_appends_or_replaces(self) -> None:
-        assert inject(b"{}", "s") == b'{"user_cache_secret":"s"}'
-        assert inject(b'{"model":"m"}', "s") == b'{"model":"m","user_cache_secret":"s"}'
-        assert inject(b'{"user_cache_secret":""}', "s") == b'{"user_cache_secret":"s"}'
-        assert inject(b'{"user_cache_secret":"x"}', "s") is None
-        assert inject(b'{"user_cache_secret":1}', "s") is None
-        assert inject(b"{}", "") is None
-        assert inject(b"", "s") is None
-        assert inject(b'{"a":"\\ud800"}', "s") == b'{"a":"\\ud800","user_cache_secret":"s"}'
-        assert inject(b'{"a":1}', 'q"é') == b'{"a":1,"user_cache_secret":"q\\"\\u00e9"}'
+        secret, salt = (json.dumps(value).encode() for value in SPEC_MEMBERS.values())
+        both = b'"user_cache_secret":' + secret + b',"cache_salt":' + salt
+        assert inject(b"{}", SPEC_SECRET) == b"{" + both + b"}"
+        assert inject(b'{"model":"m"}', SPEC_SECRET) == b'{"model":"m",' + both + b"}"
+        for given in (b'""', b"1", b"null", b'["x"]'):
+            assert inject(b'{"user_cache_secret":' + given + b"}", SPEC_SECRET) == (
+                b'{"user_cache_secret":' + secret + b',"cache_salt":' + salt + b"}"
+            ), "a value that is no secret is replaced under the client's"
+        assert inject(b'{"cache_salt":"old","a":1}', SPEC_SECRET) == (
+            b'{"cache_salt":' + salt + b',"a":1,"user_cache_secret":' + secret + b"}"
+        ), "a caller's salt is replaced where it stands"
+        assert inject(b"", SPEC_SECRET) is None
+        assert inject(b'{"a":"\\ud800"}', SPEC_SECRET) == b'{"a":"\\ud800",' + both + b"}"
+
+    @pytest.mark.parametrize(
+        ("given", "root"),
+        [(b'"caller-secret"', "caller-secret"), (b'"q\\"\\u00e9"', 'q"é'), (b'"a\\ud800"', "a\ufffd")],
+        ids=["a string", "an escaped string", "a lone surrogate, which is derived from as the replacement character"],
+    )
+    def test_the_bodys_own_secret_is_the_root(self, given: bytes, root: str) -> None:
+        injected = inject(b'{"user_cache_secret":' + given + b',"model":"m"}', SPEC_SECRET)
+        assert injected is not None
+        assert json.loads(injected) == {"model": "m", **cache_members(root)}
+        assert given not in injected, "the caller's secret is not sent"
 
     def test_inject_preserves_the_rest_of_the_body(self) -> None:
         body = b' {\n  "model" : "m",\t"n": 1.000000000000000000001, "big": 123456789012345678901234567890 }\n'
-        injected = inject(body, "s")
+        injected = inject(body, SPEC_SECRET)
+        secret, salt = (json.dumps(value).encode() for value in SPEC_MEMBERS.values())
         assert injected == (
             b' {\n  "model" : "m",\t"n": 1.000000000000000000001, "big": 123456789012345678901234567890 '
-            b',"user_cache_secret":"s"}\n'
+            b',"user_cache_secret":' + secret + b',"cache_salt":' + salt + b"}\n"
         )
-        assert inject(b'{"user_cache_secret":"a","user_cache_secret":""}', "s") is None, "a repeated field is left"
+        for repeated in (b'{"user_cache_secret":"a","user_cache_secret":""}', b'{"cache_salt":"a","cache_salt":"b"}'):
+            assert inject(repeated, SPEC_SECRET) is None, "a body that repeats a member is left"
 
     def test_path_eligible(self) -> None:
         assert path_eligible("POST", "/v1/chat/completions")

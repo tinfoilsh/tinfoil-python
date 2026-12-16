@@ -23,7 +23,7 @@ import pytest
 from openai._resource import AsyncAPIResource, SyncAPIResource
 from openai.providers import bedrock
 
-from tests.client.helpers import Recorder, report_of, response, verification
+from tests.client.helpers import Recorder, cache_members, report_of, response, verification
 from tinfoil import _cachesecret, _fetch
 from tinfoil._clients import (
     AsyncEnclaveHTTPClient,
@@ -390,7 +390,10 @@ class TestConstruction:
             "/v1/audio/transcriptions",
         ]
         assert all(r.url.host == "inference.tinfoil.sh" for r in recorder.requests)
-        assert json.loads(recorder.bodies[0])["user_cache_secret"] == "s", "the chat body passed the secret layer"
+        chat_body = json.loads(recorder.bodies[0])
+        assert {name: chat_body[name] for name in cache_members("s")} == cache_members("s"), (
+            "the chat body passed the secret layer"
+        )
         client.close()
 
     def test_responses_go_through_the_attested_transport(self, offline: Recorder) -> None:
@@ -402,7 +405,9 @@ class TestConstruction:
             recorder = below_the_attested_transport(client, by_path)
             assert client.responses.create(model="m", input="hi").output_text == "ok"
             assert [(r.url.host, r.url.path) for r in recorder.requests] == [("inference.tinfoil.sh", "/v1/responses")]
-            assert json.loads(recorder.bodies[0])["user_cache_secret"] == secret, "the body passed the secret layer"
+            assert json.loads(recorder.bodies[0])["user_cache_secret"] == cache_members(secret)["user_cache_secret"], (
+                "the body passed the secret layer"
+            )
             client.close()
 
     def test_drop_in_constructor_failure_closes_the_router_client_it_created(
@@ -552,7 +557,8 @@ class TestErrors:
         router.chat.completions.create(**params)
         router.chat.completions.create(**params, extra_body={"user_cache_secret": "end-user-7"})
         router.chat.completions.create(**params, extra_body={"user_cache_secret": ""})
-        assert [body["user_cache_secret"] for body in received] == ["client-level", "end-user-7", "client-level"]
+        for body, root in zip(received, ("client-level", "end-user-7", "client-level"), strict=True):
+            assert {name: body[name] for name in cache_members(root)} == cache_members(root)
         router.close()
 
     def test_clients_without_the_option_share_one_generated_secret(
@@ -584,12 +590,13 @@ class TestErrors:
             below_the_attested_transport(client, chat)
             client.chat.completions.create(**params)
         first.chat.completions.create(**params, extra_body={"user_cache_secret": "end-user-7"})
-        generated = received[0]["user_cache_secret"]
+        gateway_transport: Any = gateway_client._transport
+        generated = gateway_transport.secret
         assert len(generated) == 64
         assert generated not in ("from-env", "from-file")
-        assert [body["user_cache_secret"] for body in received] == [generated, generated, "client-level", "end-user-7"]
-        gateway_transport: Any = gateway_client._transport
-        assert gateway_transport.secret == generated, "the gateway client shares the process secret"
+        assert [body["user_cache_secret"] for body in received] == [
+            cache_members(root)["user_cache_secret"] for root in (generated, generated, "client-level", "end-user-7")
+        ], "the router clients and the gateway client share the process secret"
         assert secret_file.read_text() == "from-file"
         for client in (first, second, pinned):
             client.close()
@@ -695,7 +702,7 @@ async def test_async_responses_go_through_the_attested_transport(offline: Record
         recorder = below_the_attested_transport(client, by_path)
         assert (await client.responses.create(model="m", input="hi")).output_text == "ok"
         assert [(r.url.host, r.url.path) for r in recorder.requests] == [("inference.tinfoil.sh", "/v1/responses")]
-        assert json.loads(recorder.bodies[0])["user_cache_secret"] == secret
+        assert json.loads(recorder.bodies[0])["user_cache_secret"] == cache_members(secret)["user_cache_secret"]
         await client.close()
 
 

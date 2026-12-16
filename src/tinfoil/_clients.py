@@ -84,8 +84,8 @@ ASYNC_CONSTRUCTOR = "{name} is built with 'await {name}.create(...)'"
 class _Attested:
     """What the enclave and router clients share: the verified enclave and the chain their requests go through.
     The chain, from the inside out: the proxy header, one replay after a key rejection, the cache secret, and
-    origin pinning. The cache secret sits above the attested transport, so the field it adds is sealed with the
-    rest of the body or sent over the pinned connection; an empty secret, as on the enclave clients, adds none.
+    origin pinning. The cache secret sits above the attested transport, so the members it sets are sealed with the
+    rest of the body or sent over the pinned connection; an empty secret, as on the enclave clients, sets none.
     ``http_client`` is the caller's ``httpx`` client over
     the chain; ``secure`` is a second one over the same chain that OpenAI clients send through, which changes
     to the caller's client, such as its headers, authentication or event hooks, cannot reach."""
@@ -323,7 +323,7 @@ class EnclaveHTTPClient(_AttestedClient):
     seconds each; it defaults to ``DEFAULT_HTTP_TIMEOUT``.
 
     The client sends request bodies as they are: it never adds or changes a
-    ``user_cache_secret`` member, so a caller that points it at Tinfoil's
+    ``user_cache_secret`` or ``cache_salt`` member, so a caller that points it at Tinfoil's
     router and wants a scoped prompt cache sets that member in each request
     body, for example with the ``openai`` package's ``extra_body``.
 
@@ -442,7 +442,11 @@ class RouterHTTPClient(_AttestedClient):
     chooses. ``policy`` applies on top of the
     router's fixed trust, its own repository. ``user_cache_secret`` empty selects a random secret that is
     generated once per process and shared by every client in it; pass a
-    value for a secret that is stable across processes. When that secret
+    value for a secret that is stable across processes. The secret itself is
+    not sent: the client writes two values derived from it into the body of
+    each chat completions, completions and responses request, in place of a
+    caller's ``user_cache_secret`` and ``cache_salt``, and a caller's
+    non-empty ``user_cache_secret`` is the secret of its own request. When that secret
     can't be generated because the operating system's random source fails,
     the constructor raises the exception that ``secrets`` raised, unchanged,
     before any network I/O. The other options are those of
