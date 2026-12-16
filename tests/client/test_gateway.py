@@ -185,14 +185,12 @@ def spec_hints(members: str, size: int, **other: str) -> str:
     return "v=1; " + "; ".join(f"{name}={tokens[name]}" for name in members) + f"; n={size}"
 
 
-def shaped(
-    path: str, body: str | bytes, *, secret: str = SPEC_SECRET, authorization: str = SPEC_AUTHORIZATION
-) -> tuple[dict[str, object], str]:
-    """The body that a gateway client sends for a POST of ``body`` to ``path``, decoded, and its cache hints."""
-    headers = httpx.Headers({"Content-Type": "application/json", "Authorization": authorization})
+def shaped(path: str, body: str | bytes, *, secret: str = SPEC_SECRET) -> tuple[bytes, str]:
+    """The body that a gateway client sends for a POST of ``body`` to ``path``, and its cache hints."""
+    headers = httpx.Headers({"Content-Type": "application/json", "Authorization": SPEC_AUTHORIZATION})
     prepared = prepare("POST", path, headers, body.encode() if isinstance(body, str) else body, secret)
     assert prepared.body is not None
-    return json.loads(prepared.body), prepared.headers[CACHE_HINTS_HEADER]
+    return prepared.body, prepared.headers[CACHE_HINTS_HEADER]
 
 
 def hints_of(path: str, body: str | bytes, *, secret: str = SPEC_SECRET) -> dict[str, str]:
@@ -739,7 +737,7 @@ class TestCacheHints:
         path, body, hints = VECTORS[vector]
         sent, header = shaped(path, body)
         assert header == hints
-        assert sent == {**json.loads(body), **SPEC_MEMBERS}, "and every other member keeps its value"
+        assert json.loads(sent) == {**json.loads(body), **SPEC_MEMBERS}, "and every other member keeps its value"
 
     def test_each_token_is_the_keyed_hash_of_its_input(self) -> None:
         tokens = hints_of(CHAT_PATH, SPEC_BODY)
