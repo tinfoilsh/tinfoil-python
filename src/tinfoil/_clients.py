@@ -598,7 +598,8 @@ class GatewayHTTPClient:
     With None the gateway selects. The client asks it for a replica, which
     comes with its attestation, when it remembers none for a request. A
     replica that the gateway moves a request to takes the place of the one
-    remembered for it.
+    remembered for it. Every request to the gateway carries the SDK's name
+    and version.
 
     The options are copied and checked, and the constructor does no network
     I/O: a replica is selected and verified on the first request that needs

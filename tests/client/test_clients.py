@@ -61,6 +61,7 @@ from tinfoil._gateway import (
     ReplicaVerification,
 )
 from tinfoil._keys import is_key_rejection
+from tinfoil._sdkinfo import attestation_headers
 from tinfoil._tls import PinnedTransport
 from tinfoil._transport import CLIENT_CLOSED
 from tinfoil._trust import AuthorizedBy, EitherPin, EmbeddedConfig, ProjectPin, RepoPin, SignedBy, Trust
@@ -964,6 +965,10 @@ class TestGatewaySelects:
             "Bearer one",
             hints,
         )
+        for request in (asked, sealed):
+            assert {name: request.headers[name] for name in attestation_headers()} == attestation_headers(), (
+                "every request to the gateway carries the SDK's name and version"
+            )
         assert network.nonces == [bytes.fromhex(asked.url.params["nonce"])], (
             "the answer's document is verified as one fetched for the request's nonce"
         )
@@ -1070,6 +1075,8 @@ class TestGatewaySelects:
         assert "Authorization" not in relayed.headers, "a relayed fetch carries nothing that identifies the caller"
         assert (first.headers[SEAL_HEADER], second.headers[SEAL_HEADER]) == ("replica-1", "replica-2")
         assert str(second.url) == CHAT, "the re-sealed request goes to the same URL"
+        for request in (first, relayed, second):
+            assert {name: request.headers[name] for name in attestation_headers()} == attestation_headers()
 
         client.http_client.post(CHAT, json={**KEYED, "temperature": 0.5}, headers={"Authorization": "Bearer two"})
         [direct] = network.requests
@@ -1251,6 +1258,7 @@ class TestGatewaySelects:
         [listing] = network.requests
         assert SEAL_HEADER not in listing.headers
         assert ENCAPSULATED_KEY_HEADER not in listing.headers
+        assert {name: listing.headers[name] for name in attestation_headers()} == attestation_headers()
         client.close()
 
     def test_keeps_a_bounded_number_of_replicas(self, network: Network, monkeypatch: pytest.MonkeyPatch) -> None:

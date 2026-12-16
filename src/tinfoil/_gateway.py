@@ -950,6 +950,16 @@ def replica_chain_async(keyed: httpx.AsyncBaseTransport, host: str, base_url: st
     return AsyncReplay(with_enclave_url_async(keyed, host, base_url), buffer_bodies=True)
 
 
+def _identified(request: httpx.Request) -> httpx.Request:
+    """``request`` with the SDK's name and version, which every request to the gateway carries, in place of a
+    caller's values."""
+    headers = request.headers.copy()
+    headers.update(attestation_headers())
+    return httpx.Request(
+        request.method, request.url, headers=headers, stream=request.stream, extensions=request.extensions
+    )
+
+
 def _sealed(request: httpx.Request, host: str) -> httpx.Request:
     headers = request.headers.copy()
     headers[SEAL_HEADER] = host
@@ -1008,7 +1018,7 @@ class GatewayTransport(httpx.BaseTransport):
     when set, is read on every request, and a request that the transport remembers no replica for takes one of
     the entry's hosts, the first that verifies of a random order. With None the gateway selects: the transport
     asks it for a replica when it remembers none for a request. A request for the model list is sent to the
-    gateway as it is."""
+    gateway as it is. Every request to the gateway carries the SDK's name and version."""
 
     def __init__(
         self,
@@ -1121,6 +1131,7 @@ class GatewayTransport(httpx.BaseTransport):
         # Each replica's transport makes the same check; making it here refuses a request before the catalog is
         # read or a replica verified.
         check_ehbp(request)
+        request = _identified(request)
         if lists_models(request):
             return self._models_transport().handle_request(request)
         content = _buffered(request)
@@ -1366,6 +1377,7 @@ class AsyncGatewayTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         self._check_open()
         check_ehbp(request)
+        request = _identified(request)
         if lists_models(request):
             return await self._models_transport().handle_async_request(request)
         content = await _buffered_async(request)

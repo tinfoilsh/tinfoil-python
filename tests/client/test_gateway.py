@@ -1016,6 +1016,7 @@ class TestSeal:
                 bodies.append(request.read())
                 assert request.headers[MODEL_HEADER] == MODEL
                 assert request.headers[SEAL_HEADER] == host
+                assert {name: request.headers[name] for name in attestation_headers()} == attestation_headers()
                 hints.append(request.headers[CACHE_HINTS_HEADER])
                 if host == INITIAL:
                     return seal_mismatch("next.example")
@@ -1035,7 +1036,7 @@ class TestSeal:
         assert bodies[0] == bodies[1]
         assert json.loads(bodies[0]) == {**json.loads(SPEC_BODY), **SPEC_MEMBERS}
         assert hints == [spec_hints("pktsuc", len(SPEC_BODY))] * 2
-        for name in (MODEL_HEADER, CACHE_HINTS_HEADER, SEAL_HEADER):
+        for name in (MODEL_HEADER, CACHE_HINTS_HEADER, SEAL_HEADER, *attestation_headers()):
             assert name not in request.headers, "the caller's request is not mutated"
 
     def test_falls_over_to_a_replica_that_verifies(self) -> None:
@@ -1724,14 +1725,21 @@ class TestGatewaySelects:
         targets = ("https://gateway.example/v1/models", "https://gateway.example/mount/openai/v1/models?limit=2")
         for transport in (gateway.transport, with_a_catalog):
             for target in targets:
-                for headers in ({"Authorization": "Bearer one"}, {}):
-                    reply = transport.handle_request(httpx.Request("GET", target, headers=headers))
+                for headers in ({"Authorization": "Bearer one"}, {"Tinfoil-SDK": "a caller's"}):
+                    request = httpx.Request("GET", target, headers=headers)
+                    reply = transport.handle_request(request)
                     assert (reply.status_code, reply.read()) == (200, models), "the gateway's answer is returned"
                     sent = listed.requests[-1]
                     assert str(sent.url) == target
                     assert sent.headers.get("Authorization") == headers.get("Authorization")
                     for name in (SEAL_HEADER, MODEL_HEADER, CACHE_HINTS_HEADER, ENCLAVE_URL_HEADER):
                         assert name not in sent.headers, "nothing is sealed, so no replica is named"
+                    assert {name: sent.headers[name] for name in attestation_headers()} == attestation_headers(), (
+                        "it carries the SDK's name and version, in place of a caller's"
+                    )
+                    assert request.headers.get("Tinfoil-SDK") == headers.get("Tinfoil-SDK"), (
+                        "the caller's request is not changed"
+                    )
         assert len(listed.requests) == 8
         assert gateway.picks == [], "the gateway is asked for no replica"
 
@@ -2442,6 +2450,7 @@ async def test_async_gateway_selects(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (reply.status_code, await reply.aread()) == (200, models)
     assert listed.requests[0].headers["Authorization"] == "Bearer one"
     assert SEAL_HEADER not in listed.requests[0].headers
+    assert {name: listed.requests[0].headers[name] for name in attestation_headers()} == attestation_headers()
     assert len(gateway.picks) == asks, "the gateway is asked for no replica"
 
     async def streamed() -> AsyncIterator[bytes]:
