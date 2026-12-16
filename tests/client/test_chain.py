@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Callable
 import httpx
 import pytest
 
-from tests.client.helpers import Recorder, response
+from tests.client.helpers import SPEC_MEMBERS, SPEC_SECRET, Recorder, cache_members, response
 from tinfoil._chain import (
     ENCLAVE_URL_HEADER,
     NOT_REPLAYABLE,
@@ -265,12 +265,19 @@ def roundtrip(secret: str, request: httpx.Request) -> Recorder:
     return recorder
 
 
+def members_json(root: str) -> tuple[bytes, bytes]:
+    """The JSON texts of the ``user_cache_secret`` and the ``cache_salt`` that a body with the root secret ``root``
+    is sent with."""
+    members = cache_members(root)
+    return json.dumps(members["user_cache_secret"]).encode(), json.dumps(members["cache_salt"]).encode()
+
+
 class TestCacheSecretInjector:
     @pytest.mark.parametrize("path", ELIGIBLE_PATHS)
     def test_injects_on_eligible_paths(self, path: str) -> None:
-        recorder = roundtrip("s1", post_json(f"https://enclave.example.com{path}", b'{"model":"m"}'))
-        body = json.loads(recorder.bodies[0])
-        assert body["user_cache_secret"] == "s1"
+        recorder = roundtrip(SPEC_SECRET, post_json(f"https://enclave.example.com{path}", b'{"model":"m"}'))
+        assert json.loads(recorder.bodies[0]) == {"model": "m", **SPEC_MEMBERS}
+        assert SPEC_SECRET.encode() not in recorder.bodies[0], "the secret itself is not sent"
         sent = recorder.requests[0]
         assert sent.headers["Content-Length"] == str(len(recorder.bodies[0]))
         assert replayable(sent), "retries below this layer re-send the injected body"
@@ -303,30 +310,36 @@ class TestCacheSecretInjector:
             content=iter([b'{"model":', b'"m"}']),
         )
         recorder = roundtrip("s1", request)
-        assert recorder.bodies == [b'{"model":"m","user_cache_secret":"s1"}']
+        secret, salt = members_json("s1")
+        assert recorder.bodies == [b'{"model":"m","user_cache_secret":' + secret + b',"cache_salt":' + salt + b"}"]
         assert "Transfer-Encoding" not in recorder.requests[0].headers
         assert replayable(recorder.requests[0])
 
     @pytest.mark.parametrize(
-        "raw",
-        [b'{"model":"m","user_cache_secret":"end-user-7"}', b'{"model":"m","user_cache_secret":null}'],
+        ("given", "root"),
+        [(b'"end-user-7"', "end-user-7"), (b'""', "client-level"), (b"null", "client-level"), (b"7", "client-level")],
+        ids=["the body's own secret", "an empty string", "null", "a number"],
     )
-    def test_never_clobbers_non_empty_or_non_string_values(self, raw: bytes) -> None:
-        assert roundtrip("client-level", post_json("https://e.example/v1/chat/completions", raw)).bodies == [raw]
+    def test_a_callers_value_is_replaced_by_the_one_derived_from_the_root_secret(self, given: bytes, root: str) -> None:
+        raw = b'{"model":"m","seed":9007199254740993,"cache_salt":"old","user_cache_secret":' + given + b"}"
+        secret, salt = members_json(root)
+        sent = b'{"model":"m","seed":9007199254740993,"cache_salt":' + salt + b',"user_cache_secret":' + secret + b"}"
+        assert roundtrip("client-level", post_json("https://e.example/v1/chat/completions", raw)).bodies == [sent]
 
     @pytest.mark.parametrize(
         ("raw", "want"),
         [
             (
-                b'{"model":"m","seed":9007199254740993,"user_cache_secret":""}',
-                b'{"model":"m","seed":9007199254740993,"user_cache_secret":"client-level"}',
+                b'{"model":"m","user_cache_secre\\u0074":""}',
+                b'{"model":"m","user_cache_secre\\u0074":%s,"cache_salt":%s}',
             ),
-            (b'{"model":"m","user_cache_secre\\u0074":""}', b'{"model":"m","user_cache_secre\\u0074":"client-level"}'),
-            (b'{ "user_cache_secret" : "" , "x":1 }', b'{ "user_cache_secret" : "client-level" , "x":1 }'),
+            (b'{ "user_cache_secret" : "" , "x":1 }', b'{ "user_cache_secret" : %s , "x":1 ,"cache_salt":%s}'),
         ],
+        ids=["an escaped name", "whitespace around the members"],
     )
-    def test_replaces_an_empty_per_request_secret(self, raw: bytes, want: bytes) -> None:
-        assert roundtrip("client-level", post_json("https://e.example/v1/chat/completions", raw)).bodies == [want]
+    def test_only_the_two_members_are_spliced(self, raw: bytes, want: bytes) -> None:
+        sent = roundtrip("client-level", post_json("https://e.example/v1/chat/completions", raw)).bodies
+        assert sent == [want % members_json("client-level")]
 
     @pytest.mark.parametrize(
         "raw",
@@ -361,7 +374,10 @@ class TestCacheSecretInjector:
         recorder = roundtrip(
             "s1", post_json("https://e.example/v1/chat/completions", b'{"model":"m","seed":9007199254740993}\n\t ')
         )
-        assert recorder.bodies == [b'{"model":"m","seed":9007199254740993,"user_cache_secret":"s1"}\n\t ']
+        secret, salt = members_json("s1")
+        assert recorder.bodies == [
+            b'{"model":"m","seed":9007199254740993,"user_cache_secret":' + secret + b',"cache_salt":' + salt + b"}\n\t "
+        ]
 
     def test_pathologically_nested_body_is_forwarded_untouched(self) -> None:
         raw = b'{"a":' + b"[" * 100_000 + b"]" * 100_000 + b"}"
@@ -372,7 +388,7 @@ class TestCacheSecretInjector:
         recorder = Recorder()
         transport = AsyncCacheSecretInjector(recorder.async_transport, "s1")
         await transport.handle_async_request(post_json("https://e.example/v1/chat/completions", b'{"model":"m"}'))
-        assert json.loads(recorder.bodies[0])["user_cache_secret"] == "s1"
+        assert json.loads(recorder.bodies[0]) == {"model": "m", **cache_members("s1")}
 
 
 def test_enclave_chain_stacks_every_layer() -> None:
@@ -398,7 +414,7 @@ def test_enclave_chain_stacks_every_layer() -> None:
     assert len(attempts) == 2, "a key rejection is replayed once"
     for attempt, body in zip(attempts, bodies, strict=True):
         assert attempt.headers[ENCLAVE_URL_HEADER] == "https://enclave.example"
-        assert body["user_cache_secret"] == "cache-secret"
+        assert body == {"model": "m", **cache_members("cache-secret")}
     with pytest.raises(ConfigurationError):
         guard.handle_request(httpx.Request("GET", "https://elsewhere.example/v1/models"))
     assert len(attempts) == 2

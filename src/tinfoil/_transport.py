@@ -53,7 +53,7 @@ CLIENT_CLOSED = "client is closed"
 """The message of the ConfigurationError that a closed client raises."""
 TRANSPORT_RETIRED = "transport retired; retry the request"
 """The message of the ConfigurationError for a request that reached a transport after it was retired, whether a
-newer verification replaced its keys or a catalog refresh dropped its replica: the request was admitted under
+newer verification replaced its keys or a changed catalog dropped its replica: the request was admitted under
 the old routing or keys and must be sent again under the current ones."""
 
 USE_CLIENT_DEFAULT = httpx.USE_CLIENT_DEFAULT
@@ -337,6 +337,19 @@ class AttestedTransport(httpx.BaseTransport):
 
         return self._verified(True, verify, self._timeout(timeout), deadline, exclusive=True).report
 
+    def ensure_verified_with(
+        self, document: bytes, nonce: bytes, *, timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT
+    ) -> VerificationReport:
+        """``ensure_verified`` for a caller that obtained ``document``, the enclave's attestation document for
+        ``nonce``: when no verification is valid now, it verifies ``document`` in place of fetching one, in one
+        attempt, as ``Enclave.verify_document`` does. Concurrent callers share one verification, so the report may
+        be that of another caller's document or fetch."""
+
+        def verify(enclave: Enclave, **bounds: Any) -> VerificationReport:
+            return enclave.verify_document(document, nonce, **bounds)
+
+        return self._verified(False, verify, self._timeout(timeout), None).report
+
     def current_verification(self) -> VerificationReport | None:
         """The report of the verification that requests are bound to now, without I/O: the current verification's
         while it is fresh and has not been discarded or rejected, and otherwise None. Reports are immutable, so the
@@ -533,6 +546,17 @@ class AsyncAttestedTransport(httpx.AsyncBaseTransport):
             return await enclave.verify_document_async(document, nonce, **bounds)
 
         state = await self._verified(True, verify, self._timeout(timeout), deadline, exclusive=True)
+        return state.report
+
+    async def ensure_verified_with(
+        self, document: bytes, nonce: bytes, *, timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT
+    ) -> VerificationReport:
+        """``AttestedTransport.ensure_verified_with`` on the event loop."""
+
+        async def verify(enclave: Enclave, **bounds: Any) -> VerificationReport:
+            return await enclave.verify_document_async(document, nonce, **bounds)
+
+        state = await self._verified(False, verify, self._timeout(timeout), None)
         return state.report
 
     def current_verification(self) -> VerificationReport | None:

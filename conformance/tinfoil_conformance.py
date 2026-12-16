@@ -19,8 +19,10 @@ production runs; the layer on its ``VerificationError`` names the rejection,
 and the output carries the verifier's report in the JSON form that every
 Tinfoil SDK writes.
 The block stages isolate a single layer by calling into the document,
-endorsement and quote modules that the verifier uses. A stage that this
-adapter does not implement exits 20 (unsupported), never with a verdict.
+endorsement and quote modules that the verifier uses. The cache scope stage
+runs one request through the layer of a router or gateway client that shapes
+it before it is sealed or sent. A stage that this adapter does not implement
+exits 20 (unsupported), never with a verdict.
 
 ``live-verify`` and ``capture`` are the integration lane: the only commands
 that open a connection. Both fetch a fresh nonce-bound document from the
@@ -51,6 +53,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from tinfoil import _gateway
+from tinfoil._chain import CacheSecretInjector
 from tinfoil._pin import connection_cert_fp
 from tinfoil._sdkinfo import attestation_headers
 from tinfoil.verifier import (
@@ -96,6 +100,7 @@ STAGE_AUTHENTICATE_APPROVAL = "v3-authenticate-approval"
 STAGE_VERIFY_TIMESTAMP = "v3-verify-timestamp"
 STAGE_AUTHENTICATE_CONTAINERS = "v3-authenticate-containers"
 STAGE_CHECK_TIMESTAMPED_ENVELOPE = "v3-check-timestamped-envelope"
+STAGE_SCOPE_CACHE = "client-scope-cache"
 STAGE_LIVE_VERIFY = "live-verify"
 STAGE_CAPTURE = "capture"
 
@@ -111,6 +116,7 @@ ALL_STAGES = (
     STAGE_VERIFY_TIMESTAMP,
     STAGE_AUTHENTICATE_CONTAINERS,
     STAGE_CHECK_TIMESTAMPED_ENVELOPE,
+    STAGE_SCOPE_CACHE,
 )
 STAGES_SUPPORTED: tuple[str, ...] = (
     STAGE_VERIFY,
@@ -122,11 +128,16 @@ STAGES_SUPPORTED: tuple[str, ...] = (
     STAGE_VERIFY_TIMESTAMP,
     STAGE_AUTHENTICATE_CONTAINERS,
     STAGE_CHECK_TIMESTAMPED_ENVELOPE,
+    STAGE_SCOPE_CACHE,
 )
 
 # The measurement types of the wire contract.
 SEV_SNP_MEASUREMENT_TYPE = "https://tinfoil.sh/predicate/sev-snp-guest/v2"
 TDX_MEASUREMENT_TYPE = "https://tinfoil.sh/predicate/tdx-guest/v2"
+
+# The clients whose request shaping the cache scope stage runs.
+ROUTE_ROUTER = "router"
+ROUTE_GATEWAY = "gateway"
 
 # The integration lane's wire facts.
 ATTESTATION_ENDPOINT = "/.well-known/tinfoil-attestation"
@@ -171,6 +182,10 @@ _INPUT_MEMBERS = frozenset(
         "artifact_digest_hex",
         "timestamp_response_b64",
         "timestamp_input_b64",
+        "route",
+        "user_cache_secret",
+        "request_path",
+        "request_body_b64",
     }
 )
 _LOWER_HEX = re.compile(r"^[0-9a-f]*$")
@@ -186,7 +201,9 @@ class Input:
 
     Document stages read ``document``, ``nonce``, ``repo`` and ``project``; the approval
     stage reads ``bundle_json``, ``signing_keys_pem`` and ``artifact_digest``;
-    the timestamp stage reads ``timestamp_response`` and ``timestamp_input``.
+    the timestamp stage reads ``timestamp_response`` and ``timestamp_input``;
+    the cache scope stage reads ``route``, ``user_cache_secret``,
+    ``request_path`` and ``request_body``.
     Absent trust roots select the embedded production roots. Which members a
     stage requires is checked by the stage, not here: the Input schema makes
     every member optional and the fixture schema decides per stage.
@@ -207,6 +224,10 @@ class Input:
     artifact_digest: str
     timestamp_response: bytes | None
     timestamp_input: bytes | None
+    route: str
+    user_cache_secret: str
+    request_path: str
+    request_body: bytes | None
 
     @classmethod
     def from_json(cls, data: Any) -> Input:
@@ -244,6 +265,7 @@ class Input:
         tsr = _string(data, "timestamp_response_b64")
         tsi = _string(data, "timestamp_input_b64")
         repo = _string(data, "repo")
+        body = _string(data, "request_body_b64")
 
         return cls(
             document=_base64(document, "document_b64") if document else None,
@@ -259,6 +281,10 @@ class Input:
             artifact_digest=_lower_hex(_string(data, "artifact_digest_hex"), "artifact_digest_hex"),
             timestamp_response=_base64(tsr, "timestamp_response_b64") if tsr else None,
             timestamp_input=_base64(tsi, "timestamp_input_b64") if tsi else None,
+            route=_string(data, "route"),
+            user_cache_secret=_string(data, "user_cache_secret"),
+            request_path=_string(data, "request_path"),
+            request_body=_base64(body, "request_body_b64") if "request_body_b64" in data else None,
         )
 
 
@@ -375,6 +401,8 @@ def _run_stage(stage: str, raw: Any) -> Result:
         return _authenticate_containers(decoded)
     if stage == STAGE_CHECK_TIMESTAMPED_ENVELOPE:
         return _check_timestamped_envelope(decoded)
+    if stage == STAGE_SCOPE_CACHE:
+        return _scope_cache(decoded)
     return _unsupported(stage)
 
 
@@ -652,6 +680,35 @@ def _check_timestamped_envelope(decoded: Input) -> Result:
     issued = datetime.fromtimestamp(0, UTC) + timedelta(seconds=issued_at)
     outputs = {"timestamp": issued.strftime("%Y-%m-%dT%H:%M:%SZ")}
     return Result({"stage": STAGE_CHECK_TIMESTAMPED_ENVELOPE, "accepted": True, "outputs": outputs}, EXIT_ACCEPTED)
+
+
+def _scope_cache(decoded: Input) -> Result:
+    """One POST with a JSON body through the layer of a router client or of a gateway client that shapes a request
+    before its body is sealed or sent: the body that the client sends and, when it sets them, its cache hints.
+    Nothing is contacted. A route other than the two, an empty secret and an absent body or path are malformed
+    input."""
+    routes = (ROUTE_ROUTER, ROUTE_GATEWAY)
+    if decoded.route not in routes or not decoded.user_cache_secret or decoded.request_body is None:
+        return _malformed(STAGE_SCOPE_CACHE)
+    if not decoded.request_path.startswith("/"):
+        return _malformed(STAGE_SCOPE_CACHE)
+    headers = httpx.Headers({"Content-Type": "application/json"})
+    hints = None
+    if decoded.route == ROUTE_GATEWAY:
+        prepared = _gateway.prepare(
+            "POST", decoded.request_path, headers, decoded.request_body, decoded.user_cache_secret
+        )
+        sent = decoded.request_body if prepared.body is None else prepared.body
+        hints = prepared.headers.get(_gateway.CACHE_HINTS_HEADER)
+    else:
+        url = f"https://router.invalid{decoded.request_path}"
+        request = httpx.Request("POST", url, headers=headers, content=decoded.request_body)
+        echo = httpx.MockTransport(lambda shaped: httpx.Response(200, content=shaped.read()))
+        sent = CacheSecretInjector(echo, decoded.user_cache_secret).handle_request(request).read()
+    outputs = {"request_body_b64": base64.b64encode(sent).decode()}
+    if hints is not None:
+        outputs["cache_hints"] = hints
+    return Result({"stage": STAGE_SCOPE_CACHE, "accepted": True, "outputs": outputs}, EXIT_ACCEPTED)
 
 
 def _verify_timestamp(decoded: Input) -> Result:

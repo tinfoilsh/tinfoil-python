@@ -3,6 +3,7 @@ can be swapped, a fake EHBP server and recording transports."""
 
 from __future__ import annotations
 
+import base64
 import http.server
 import os
 import socket
@@ -19,8 +20,9 @@ from typing import Any, Protocol
 import httpx
 import pytest
 from cryptography import x509
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import x25519
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.x509.oid import ExtendedKeyUsageOID
 from ehbp.derive import derive_response_keys, encrypt_chunk, frame_chunk
 from ehbp.protocol import (
@@ -194,6 +196,28 @@ def current_facts(keyed: AttestedTransport | AsyncAttestedTransport) -> Verified
     transport would send under once the state is valid."""
     state = keyed._current
     return None if state is None else state.facts
+
+
+SPEC_SECRET = "test-secret"
+SPEC_MEMBERS = {
+    "user_cache_secret": "KqdnLRGE_WzkenhJak71wArWVJYxTL01IFGkqxcX3Q4",
+    "cache_salt": "F2pNViQ1aUPagy4IE_5pVQqz2FJKADsdYuTEsV0tFes",
+}
+"""The cache secret of the client specification's vectors, and the two members that a client writes for it."""
+
+
+def cache_members(root: str) -> dict[str, str]:
+    """The two members that a client writes into a body whose root secret is ``root``, derived here without the
+    client."""
+
+    def sent(info: bytes) -> str:
+        key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info).derive(root.encode())
+        return base64.urlsafe_b64encode(key).rstrip(b"=").decode()
+
+    return {
+        "user_cache_secret": sent(b"tinfoil/client-cache-secret/v1"),
+        "cache_salt": sent(b"tinfoil/client-cache-salt/v2"),
+    }
 
 
 def response(status: int = 200, content: bytes = b"", headers: dict[str, str] | None = None) -> httpx.Response:

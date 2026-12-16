@@ -5,8 +5,9 @@ binds every request to the keys of the current verification, so a caller's
 own timeouts and request options keep the guarantees. Each constructor
 checks its options before any network I/O, then does the route's first
 network work before it returns, so a misconfigured client fails here rather
-than on its first request. The asynchronous clients are built with
-``await Cls.create(...)``.
+than on its first request. The gateway route has none: its client does no
+network I/O until a model's first request. The asynchronous clients are
+built with ``await Cls.create(...)``.
 """
 
 from __future__ import annotations
@@ -83,8 +84,8 @@ ASYNC_CONSTRUCTOR = "{name} is built with 'await {name}.create(...)'"
 class _Attested:
     """What the enclave and router clients share: the verified enclave and the chain their requests go through.
     The chain, from the inside out: the proxy header, one replay after a key rejection, the cache secret, and
-    origin pinning. The cache secret sits above the attested transport, so the field it adds is sealed with the
-    rest of the body or sent over the pinned connection; an empty secret, as on the enclave clients, adds none.
+    origin pinning. The cache secret sits above the attested transport, so the members it sets are sealed with the
+    rest of the body or sent over the pinned connection; an empty secret, as on the enclave clients, sets none.
     ``http_client`` is the caller's ``httpx`` client over
     the chain; ``secure`` is a second one over the same chain that OpenAI clients send through, which changes
     to the caller's client, such as its headers, authentication or event hooks, cannot reach."""
@@ -322,7 +323,7 @@ class EnclaveHTTPClient(_AttestedClient):
     seconds each; it defaults to ``DEFAULT_HTTP_TIMEOUT``.
 
     The client sends request bodies as they are: it never adds or changes a
-    ``user_cache_secret`` member, so a caller that points it at Tinfoil's
+    ``user_cache_secret`` or ``cache_salt`` member, so a caller that points it at Tinfoil's
     router and wants a scoped prompt cache sets that member in each request
     body, for example with the ``openai`` package's ``extra_body``.
 
@@ -441,7 +442,11 @@ class RouterHTTPClient(_AttestedClient):
     chooses. ``policy`` applies on top of the
     router's fixed trust, its own repository. ``user_cache_secret`` empty selects a random secret that is
     generated once per process and shared by every client in it; pass a
-    value for a secret that is stable across processes. When that secret
+    value for a secret that is stable across processes. The secret itself is
+    not sent: the client writes two values derived from it into the body of
+    each chat completions, completions and responses request, in place of a
+    caller's ``user_cache_secret`` and ``cache_salt``, and a caller's
+    non-empty ``user_cache_secret`` is the secret of its own request. When that secret
     can't be generated because the operating system's random source fails,
     the constructor raises the exception that ``secrets`` raised, unchanged,
     before any network I/O. The other options are those of
@@ -539,8 +544,8 @@ credentials."""
 
 
 def _gateway_url(url: str | None) -> str:
-    """The gateway's URL, with a trailing slash, which requests are sent to and which the catalog and the
-    attestation relay join under."""
+    """The gateway's URL, with a trailing slash, which requests are sent to and which the attestation fetches join
+    under."""
     base_url = url or DEFAULT_GATEWAY_URL
     try:
         origin = origin_of(base_url)
@@ -558,9 +563,11 @@ class GatewayHTTPClient:
 
     ``model_pins`` pins models to repositories. A model without a pin is
     served only from the ``tinfoil-inference`` config registry project that
-    the catalog names for it, which its replicas are verified against; a
-    request for any other model fails with ``ConfigurationError`` without
-    contacting a replica. ``policy``, a ``tinfoil.verifier.Policy``, is the
+    the gateway, or the ``catalog``, names for it, which its replicas are
+    verified against; a
+    request for a model without a pin that they name anything else for, or
+    for a model that the ``catalog`` lacks, fails with ``ConfigurationError``
+    without contacting a replica. ``policy``, a ``tinfoil.verifier.Policy``, is the
     verification policy for models without a pin and for pins that set none,
     and is checked even when every pin sets its own; a pin's own policy
     replaces it entirely for that model. ``verification_check`` is called with each
@@ -571,27 +578,41 @@ class GatewayHTTPClient:
     ``user_cache_secret`` empty selects the random
     secret that is generated once per process, as on ``RouterHTTPClient``,
     whose constructor fails the same way when that secret can't be generated;
-    the gateway sees a cache prefix keyed on it, never the secret. ``url``
+    the body carries the values derived from it as a router client's does,
+    and the gateway sees cache hints keyed on it, never the secret. ``url``
     is the gateway's URL: its origin, or the URL that it is mounted under,
     exposed as ``base_url`` with a trailing slash; None selects Tinfoil's
     gateway, ``https://inference-gateway.tinfoil.sh/``. Its path, if any, is
     where the gateway is mounted, not the API path, as for an ``EHBP``
-    proxy URL: the catalog, the attestation relay and an ``OpenAIClient``'s
+    proxy URL: the attestation fetches and an ``OpenAIClient``'s
     ``api_path``, ``/v1/`` by default, all join under it, so that
     ``https://gateway.example/tinfoil`` sends chat completions to
     ``https://gateway.example/tinfoil/v1/chat/completions``. It must use
     HTTPS, and a URL with user information, a query or a fragment is a
-    ConfigurationError. ``catalog`` is read on every request and
-    must return an immutable mapping; None fetches the gateway's catalog
-    when the client is created and refreshes it every 10 seconds while the
-    client is used, keeping the last catalog when a refresh fails.
+    ConfigurationError. The client remembers one replica for each model and
+    cache hints, without the size of the body and whatever the credential,
+    so that a conversation stays on one replica as it grows. ``catalog``,
+    when set, is read on every request and
+    must return an immutable mapping: a request that no replica is
+    remembered for takes a host of the model's entry, the first that
+    verifies of a random order, so that requests spread over the hosts.
+    With None the gateway selects. The client asks it for a replica, which
+    comes with its attestation, when it remembers none for a request. A
+    replica that the gateway moves a request to takes the place of the one
+    remembered for it. Every request to the gateway carries the SDK's name
+    and version.
 
-    The options are copied and checked before any network I/O; the catalog
-    is then fetched before the constructor returns. A model's replicas are
-    verified on its first request, so pins may name models the catalog does
-    not list. A verified replica's transport is kept while the catalog lists
-    its host; when a changed catalog no longer does, the transport takes no
-    new requests and closes once its responses in flight are done.
+    The options are copied and checked, and the constructor does no network
+    I/O: a replica is selected and verified on the first request that needs
+    one, so an unreachable gateway fails there, and pins may name models
+    that the gateway does not serve. A request for the model list, such as
+    an ``OpenAIClient``'s, is sent to the gateway as it is and answered by
+    it. With a ``catalog``, a verified replica's transport is kept while the
+    catalog lists its host; when a changed catalog no longer does, the
+    transport takes no new requests and closes once its responses in flight
+    are done. The client keeps at most 256 replicas, and gives up the one
+    that it used least recently for another in the same way. It remembers
+    the replica of at most 1024 requests.
 
     Experimental: the gateway route is new, and this API may change or be
     removed in a later release.
@@ -625,18 +646,20 @@ class GatewayHTTPClient:
         # What OpenAI clients send through, which changes to the caller's client cannot reach.
         self._secure = httpx.Client(transport=guard, timeout=timeout)
         self._base_url = base_url
-        try:
-            self._transport.models()
-        except BaseException:
-            self.close()
-            raise
 
     @property
     def http_client(self) -> httpx.Client:
         """The ``httpx`` client that seals each request to a verified replica of its model. Requests never
         follow redirects: a 3xx response is returned to the caller. Request bodies are read into memory, since a
         sealed body may be sent again after a key rotation or a seal redirect; a multipart upload with an
-        explicit ``X-Tinfoil-Model`` header is the exception and streams."""
+        explicit ``X-Tinfoil-Model`` header is the exception and streams. A ``GET`` without a body whose path
+        ends with ``/models`` is not sealed: it goes to the gateway as it is, and the gateway's answer is returned
+        unchanged. Without a ``catalog``, when the gateway refuses to select a replica for a request, with a
+        status such as 404 for a model that it does not serve or 503 for one without a healthy replica, its
+        answer, which is not attested, is the request's response: nothing is sealed, and no error is raised. The
+        refusal does not replace the failed verification of a replica that the gateway selected for the same
+        request before it: that request fails with the verification error. A request that names no model for
+        the gateway to select a replica of is a ConfigurationError."""
         return self._http_client
 
     @property
@@ -645,21 +668,17 @@ class GatewayHTTPClient:
         ``url`` option with a trailing slash, as ``EnclaveHTTPClient.base_url`` returns an ``EHBP`` proxy URL."""
         return self._base_url
 
-    def models(self, *, timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT) -> list[str]:
-        """The catalog's models that the client's policy serves, sorted, without verifying replicas. A failed
-        catalog refresh does not fail it; only the first fetch can. ``timeout`` bounds each network operation of
-        a catalog fetch that the call makes: ``httpx.USE_CLIENT_DEFAULT``, the default, selects the client's
-        own, None disables the timeout, and the fetch as a whole is bounded at 10 seconds besides."""
-        return self._transport.models(timeout=timeout)
-
     def ensure_verified(
         self, model: str, *, timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT
     ) -> VerificationReport:
         """The report of a verification that is valid now of a replica serving ``model``, verifying replicas only
-        if needed.
-        ``timeout`` bounds each network operation of the catalog and attestation fetches that the call makes:
+        if needed. Without a ``catalog``, the replica is the one remembered for the model alone, which the gateway
+        selects for a request without a credential or cache hints; a gateway that answers that it does not serve
+        ``model``, with 404, is a ConfigurationError,
+        and one that refuses with any other error status a NetworkError.
+        ``timeout`` bounds each network operation of the attestation fetches that the call makes:
         ``httpx.USE_CLIENT_DEFAULT``, the default, selects the client's own, None disables the timeout, and each
-        fetch as a whole is bounded besides, at 10 seconds for the catalog and 30 for an attestation."""
+        fetch as a whole is bounded besides, at 30 seconds."""
         return self._transport.ensure_verified(model, timeout=timeout)
 
     def reverify(
@@ -673,13 +692,15 @@ class GatewayHTTPClient:
         an AttestationError discards the replica's cached verification, so that ``reverify`` moves on to the
         next replica, as ``ensure_verified`` then does, and a failure of any other category keeps it while it is
         still valid. A replica that had no verification to keep is passed over too. When no replica passes or
-        keeps a valid verification, it raises the last failure. A model without a pin is a ConfigurationError,
-        and nothing is verified. ``timeout`` is as for ``ensure_verified``."""
+        keeps a valid verification, it raises the last failure. Without a ``catalog``, moving on asks the gateway
+        for another replica, a bounded number of times. ``timeout`` is as for ``ensure_verified``."""
         return self._transport.reverify(model, timeout=timeout)
 
     def replicas(self) -> list[ReplicaVerification]:
-        """One entry for each replica that the client has tried to verify and that the catalog still lists, failed
-        replicas included, sorted by host, without I/O. An entry's ``current`` follows the rule of
+        """One entry for each replica that the client has tried to verify and still keeps, failed replicas
+        included, sorted by host, without I/O. The client keeps at most 256 replicas, and with a ``catalog``
+        it gives up those of hosts that a changed catalog no longer lists. An entry's ``current`` follows the
+        rule of
         ``EnclaveHTTPClient.current_verification`` for that replica: the report of the replica's verification
         while it is fresh and has not been discarded, and otherwise None. Its ``last_attempt`` holds the
         replica's most recent attempt, as ``last_verification_attempt`` describes: a failed attempt replaces an
@@ -687,8 +708,8 @@ class GatewayHTTPClient:
         return self._transport.replicas()
 
     def close(self) -> None:
-        """Releases every replica's connections and stops catalog refreshes; one in flight finishes on its own
-        and its result is dropped. After it, the client's own methods raise ConfigurationError, while a request
+        """Releases every replica's connections. After it, the client's own methods raise ConfigurationError,
+        while a request
         sent through the closed ``http_client`` raises the ``RuntimeError`` that ``httpx`` raises for a closed
         client. An OpenAI client built over this one closes it with itself, and its copies share it, so closing
         a copy closes the original's too. A client is not shared across ``os.fork``: its connections and
@@ -707,7 +728,7 @@ class GatewayHTTPClient:
 
 class AsyncGatewayHTTPClient:
     """``GatewayHTTPClient`` for asyncio, built with ``await AsyncGatewayHTTPClient.create(...)``, which takes the
-    same arguments.
+    same arguments and does no network I/O either.
 
     Experimental: the gateway route is new, and this API may change or be
     removed in a later release.
@@ -746,13 +767,7 @@ class AsyncGatewayHTTPClient:
             user_cache_secret=user_cache_secret,
             timeout=timeout,
         )
-        client = cls(_transport=transport, _base_url=base_url)
-        try:
-            await transport.models()
-        except BaseException:
-            await client.close()
-            raise
-        return client
+        return cls(_transport=transport, _base_url=base_url)
 
     @property
     def http_client(self) -> httpx.AsyncClient:
@@ -764,10 +779,6 @@ class AsyncGatewayHTTPClient:
     def base_url(self) -> str:
         """The gateway's URL, which requests are sent to: the ``url`` option with a trailing slash."""
         return self._base_url
-
-    async def models(self) -> list[str]:
-        """The catalog's models that the client's policy serves, sorted, without verifying replicas."""
-        return await self._transport.models()
 
     async def ensure_verified(self, model: str) -> VerificationReport:
         """The report of a verification that is valid now of a replica serving ``model``."""
@@ -784,7 +795,7 @@ class AsyncGatewayHTTPClient:
         return self._transport.replicas()
 
     async def close(self) -> None:
-        """Releases every replica's connections and stops catalog refreshes; see the synchronous client for what
+        """Releases every replica's connections; see the synchronous client for what
         a closed client refuses, how OpenAI copies share it, and forking."""
         await self._http_client.aclose()
         await self._secure.aclose()

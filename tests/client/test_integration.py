@@ -73,7 +73,8 @@ def serving(models: Models, kind: str, endpoint: str) -> str:
 @pytest.fixture(scope="module")
 def catalog() -> Catalog:
     """The gateway's catalog, which the gateway tests take their models from. A test serves its client this one
-    snapshot, so that a catalog update between two fetches cannot change what it expects."""
+    snapshot as its catalog, so that the client selects its replicas among the snapshot's hosts and a catalog
+    update between two fetches cannot change what the test expects."""
     return fetch_catalog(urlsplit(DEFAULT_GATEWAY_URL).netloc)
 
 
@@ -244,7 +245,6 @@ def test_gateway_serves_a_pinned_model(catalog: Catalog) -> None:
     if not pins:
         pytest.skip("the gateway's catalog names no project")
     with GatewayHTTPClient(model_pins=pins, catalog=lambda: catalog, user_cache_secret=CACHE_SECRET) as gateway:
-        assert gateway.models() == sorted(pins)
         model = min(pins)
         assert verified_references(gateway, model) == {catalog[model].project}
 
@@ -256,7 +256,6 @@ def test_gateway_serves_a_model_pinned_to_a_repository(catalog: Catalog) -> None
     if not pins:
         pytest.skip("the gateway's catalog lists no model by a repository alone")
     with GatewayHTTPClient(model_pins=pins, catalog=lambda: catalog, user_cache_secret=CACHE_SECRET) as gateway:
-        assert gateway.models() == sorted(catalog)
         model = min(pins)
         assert verified_references(gateway, model) == {catalog[model].repo}
 
@@ -266,6 +265,5 @@ def test_gateway_serves_an_unpinned_model_from_its_project(catalog: Catalog) -> 
     if not projects:
         pytest.skip("the gateway's catalog names no project")
     with GatewayHTTPClient(catalog=lambda: catalog, user_cache_secret=CACHE_SECRET) as gateway:
-        assert gateway.models() == sorted(projects)
         model = min(projects)
         assert verified_references(gateway, model) == {projects[model]}

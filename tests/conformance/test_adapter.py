@@ -8,6 +8,7 @@ nothing else. The CLI is exercised once end to end as a subprocess.
 from __future__ import annotations
 
 import base64
+import decimal
 import hashlib
 import io
 import json
@@ -185,6 +186,10 @@ def test_input_decodes_every_member() -> None:
             "artifact_digest_hex": "ab" * 32,
             "timestamp_response_b64": "AA==",
             "timestamp_input_b64": "AQ==",
+            "route": "gateway",
+            "user_cache_secret": "secret",
+            "request_path": "/v1/responses",
+            "request_body_b64": "e30=",
         }
     )
     assert decoded.document == b"{}"
@@ -202,6 +207,8 @@ def test_input_decodes_every_member() -> None:
     assert decoded.artifact_digest == "ab" * 32
     assert decoded.timestamp_response == b"\x00"
     assert decoded.timestamp_input == b"\x01"
+    assert (decoded.route, decoded.user_cache_secret, decoded.request_path) == ("gateway", "secret", "/v1/responses")
+    assert decoded.request_body == b"{}"
 
 
 def test_zero_verification_time_selects_the_current_time() -> None:
@@ -221,6 +228,8 @@ def test_absent_members_select_defaults() -> None:
     assert decoded.verification_time is None
     assert decoded.signing_keys_pem == ()
     assert decoded.artifact_digest == ""
+    assert (decoded.route, decoded.user_cache_secret, decoded.request_path) == ("", "", "")
+    assert decoded.request_body is None
 
 
 _LAYERS = ("envelope", "provenance", "quote", "policy")
@@ -288,6 +297,80 @@ def check_report(output: dict[str, Any]) -> None:
         assert _LAYERS[failed[0]] == "policy"
 
 
+def assert_scoped_request(given: dict[str, Any], expected: dict[str, Any], outputs: dict[str, Any]) -> None:
+    """What a cache scope accept sends, as the suite's runner checks it: the declared cache members in a body
+    that is otherwise the input's, or the input body as it is when none is declared, and the declared hints or
+    none."""
+    body = base64.b64decode(given["request_body_b64"])
+    sent = base64.b64decode(outputs["request_body_b64"], validate=True)
+    if "user_cache_secret" in expected:
+        members = {name: expected[name] for name in ("user_cache_secret", "cache_salt")}
+        # Every number is read as a decimal, so that one changed in a digit that a float does not hold is seen.
+        want, have = (json.loads(text, parse_float=decimal.Decimal) for text in (body, sent))
+        assert have == {**want, **members}
+    else:
+        assert sent == body
+    assert outputs.get("cache_hints") == expected.get("cache_hints")
+
+
+_SCOPED: dict[str, Any] = {
+    "schema_version": "1",
+    "route": "gateway",
+    "user_cache_secret": "test-secret",
+    "request_path": "/v1/chat/completions",
+    "request_body_b64": base64.b64encode(
+        b'{"model":"test-model","prompt_cache_key":"spec","seed":12345678901234567890,"messages":[]}'
+    ).decode(),
+}
+_SCOPED_MEMBERS = {
+    "user_cache_secret": "KqdnLRGE_WzkenhJak71wArWVJYxTL01IFGkqxcX3Q4",
+    "cache_salt": "F2pNViQ1aUPagy4IE_5pVQqz2FJKADsdYuTEsV0tFes",
+}
+
+
+@pytest.mark.parametrize(
+    ("changed", "expected"),
+    [
+        (
+            {},
+            {
+                **_SCOPED_MEMBERS,
+                "cache_hints": "v=1; p=2887dac03c29918ecc3f73d87cbdcb32; k=51bdb59471bd66de059ebb31078d37a3; n=90",
+            },
+        ),
+        ({"route": "router"}, _SCOPED_MEMBERS),
+        ({"request_path": "/v1/embeddings"}, {}),
+        ({"route": "router", "request_path": "/v1/embeddings"}, {}),
+        ({"request_body_b64": base64.b64encode(b'["hello"]').decode()}, {}),
+    ],
+    ids=["gateway", "router", "gateway, not eligible", "router, not eligible", "gateway, not an object"],
+)
+def test_scope_cache_reports_the_request_that_a_client_sends(changed: dict[str, str], expected: dict[str, str]) -> None:
+    given = {**_SCOPED, **changed}
+    result = adapter.run(adapter.STAGE_SCOPE_CACHE, given)
+    assert result.exit_code == adapter.EXIT_ACCEPTED, result.diagnostic
+    assert result.output["accepted"] is True
+    assert_scoped_request(given, expected, result.output["outputs"])
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"route": "enclave"},
+        {"route": ""},
+        {"user_cache_secret": ""},
+        {"request_body_b64": "@@"},
+        {"request_path": "v1"},
+    ],
+    ids=["another route", "no route", "an empty secret", "a body that is not base64", "a path without its slash"],
+)
+def test_scope_cache_reports_malformed_input(changed: dict[str, str]) -> None:
+    result = adapter.run(adapter.STAGE_SCOPE_CACHE, {**_SCOPED, **changed})
+    assert result.exit_code == adapter.EXIT_MALFORMED
+    without_a_body = {name: value for name, value in _SCOPED.items() if name != "request_body_b64"}
+    assert adapter.run(adapter.STAGE_SCOPE_CACHE, without_a_body).exit_code == adapter.EXIT_MALFORMED
+
+
 def test_vector(fixture: dict[str, Any]) -> None:
     """Each vector: the fixture's verdict and facts, or a clean unsupported, and a report that agrees with the
     verdict."""
@@ -324,6 +407,8 @@ def test_vector(fixture: dict[str, Any]) -> None:
         for key in _FACTS:
             if key in expected:
                 assert facts.get(key) == expected[key], key
+        if stage == adapter.STAGE_SCOPE_CACHE:
+            assert_scoped_request(fixture["input"], expected, facts)
     else:
         want_exit = adapter.EXIT_MALFORMED if expects_malformed else adapter.EXIT_REJECTED
         assert result.exit_code == want_exit, result.output

@@ -1,19 +1,23 @@
-"""The ``user_cache_secret`` that scopes the prompt cache to one user: its resolution, the requests that carry it,
-and its injection into a request body.
+"""The cache secret that scopes the prompt cache to one user: its resolution, the requests that carry it, and the
+two values derived from it that are written into a request body.
 
-The router derives the request's prefix-cache namespace from the field:
-requests carrying the same secret under the same API identity share cached
-prompt prefixes, and requests carrying different secrets cannot observe
-each other's cache timing. The router and gateway clients resolve it in this
-order; a client for an explicit enclave has no cache-secret option and sends
-request bodies as they are, since other enclaves do not read the field:
+Requests whose bodies carry the same values under the same API identity
+share cached prompt prefixes, and requests that carry different ones cannot
+observe each other's cache timing. The router and gateway clients resolve
+the root secret of a request in this order; a client for an explicit enclave
+has no cache-secret option and sends request bodies as they are:
 
-1. a non-empty per-request ``user_cache_secret`` field in the body,
+1. a non-empty per-request ``user_cache_secret`` string in the body,
 2. the client's ``user_cache_secret`` option,
 3. a random secret that is generated in memory once per process and shared by
    every client in the process. A process created by ``os.fork`` after the
    secret exists keeps its parent's secret, so prefork workers of one
    application share a cache namespace, as they share an API identity.
+
+The root secret never leaves the client. The body's ``user_cache_secret``
+and ``cache_salt`` members are set to values derived from it alone: no
+credential and no model enters a derivation, so an application must not
+give one secret to callers whose caches are to be kept apart.
 
 The SDK reads no environment variable or file for the secret. The generated
 secret lasts only as long as the process, so applications that want a
@@ -21,12 +25,13 @@ stable secret across processes or machines pass ``user_cache_secret``
 themselves.
 
 Injection happens in the transport, before the body is sealed or sent over
-the pinned connection, so the secret is only ever visible to the verified
-enclave.
+the pinned connection, so the derived values are only ever visible to the
+verified enclave.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -34,11 +39,18 @@ import secrets
 import threading
 from dataclasses import dataclass
 
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
 FIELD = "user_cache_secret"
-"""The router-only request-body field. A non-empty string scopes the prompt cache to that secret."""
+"""The request-body field. A caller's non-empty string is the root secret of its request, and the client sends a
+value derived from the root secret in its place."""
 CACHE_SALT_FIELD = "cache_salt"
-"""The field a gateway client derives from the secret instead of sending it."""
+"""The field that carries a second derived value, which a replica that does not read ``FIELD`` yet uses."""
 MODEL_FIELD = "model"
+SECRET_INFO = b"tinfoil/client-cache-secret/v1"
+SALT_INFO = b"tinfoil/client-cache-salt/v2"
+DERIVED_BYTES = 32
 _PATHS = ("/chat/completions", "/completions", "/responses")
 """The OpenAI-compatible endpoints whose bodies carry the field, matched by suffix so that custom base URLs with
 a path prefix or without a /v1 root qualify. Other endpoints do not prefix-cache and may reject unknown
@@ -208,14 +220,60 @@ def has_duplicates(members: list[Member], *keys: str) -> bool:
     return any(sum(1 for member in members if member.key == key) > 1 for key in keys)
 
 
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+"""A surrogate that a decoded JSON string still holds: one that ``\\u`` spelled without its pair."""
+_REPLACEMENT_CHARACTER = "\ufffd"
+
+
+def utf8(text: str) -> bytes:
+    """``text`` in UTF-8. A lone surrogate, which a JSON string can spell and UTF-8 cannot encode, becomes the
+    replacement character."""
+    try:
+        return text.encode()
+    except UnicodeEncodeError:
+        return _LONE_SURROGATE.sub(_REPLACEMENT_CHARACTER, text).encode()
+
+
+def derive(root: str, info: bytes) -> bytes:
+    """``DERIVED_BYTES`` bytes that depend on the root secret ``root`` and on ``info``, which names their use, and
+    on nothing else."""
+    return HKDF(algorithm=hashes.SHA256(), length=DERIVED_BYTES, salt=None, info=info).derive(utf8(root))
+
+
+def scope(text: str, members: list[Member], client_secret: str) -> tuple[str, str]:
+    """The root secret of a request whose body ``text`` has the top-level ``members``, and the body with its
+    ``FIELD`` and ``CACHE_SALT_FIELD`` members set to the values derived from that secret, whatever the caller
+    wrote there. The root secret is the body's non-empty string ``FIELD``, otherwise ``client_secret``; with
+    neither, the secret returned is empty and nothing changes. Only the two members are spliced, so every other
+    byte the caller sent, its whitespace, key order and number spelling included, stays as it is."""
+    by_key = {member.key: member for member in members}
+    root = client_secret
+    given = by_key.get(FIELD)
+    if given is not None and text[given.value_start] == '"':
+        root = json.loads(text[given.value_start : given.value_end]) or client_secret
+    if not root:
+        return "", text
+    edits: list[tuple[int, int, str]] = []
+    added = ""
+    for name, info in ((FIELD, SECRET_INFO), (CACHE_SALT_FIELD, SALT_INFO)):
+        value = json.dumps(base64.urlsafe_b64encode(derive(root, info)).rstrip(b"=").decode())
+        member = by_key.get(name)
+        if member is None:
+            added += f',"{name}":{value}'
+        else:
+            edits.append((member.value_start, member.value_end, value))
+    close = text.rindex("}")
+    edits.append((close, close, added if members else added.removeprefix(",")))
+    # The spans do not overlap, so applying them from the end keeps the earlier offsets valid.
+    for start, end, replacement in sorted(edits, reverse=True):
+        text = text[:start] + replacement + text[end:]
+    return root, text
+
+
 def inject(raw: bytes, secret: str) -> bytes | None:
-    """``raw`` with ``secret`` as its ``user_cache_secret`` member, or None when the body must be forwarded
-    unchanged: it is not one JSON object, it carries trailing data, or it already carries the field as a non-empty
-    string, as a non-string, or more than once. An empty string is replaced. The field is spliced into the text,
-    so everything the caller sent, including number precision, stays byte-identical. A body with a repeated
-    ``model`` or ``cache_salt`` member is forwarded unchanged as well."""
-    if not secret or not raw:
-        return None
+    """``raw`` with the values derived from its root secret as ``scope`` writes them, ``secret`` being the
+    client-level one, or None when the body must be forwarded unchanged: it is not one JSON object, it carries
+    trailing data, or it repeats the ``FIELD``, ``CACHE_SALT_FIELD`` or ``model`` member."""
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -223,16 +281,7 @@ def inject(raw: bytes, secret: str) -> bytes | None:
     members = scan_object(text)
     if members is None or has_duplicates(members, FIELD, MODEL_FIELD, CACHE_SALT_FIELD):
         return None
-    value = json.dumps(secret)
-    existing = [member for member in members if member.key == FIELD]
-    if existing:
-        member = existing[0]
-        if text[member.value_start : member.value_end] != '""':
-            return None
-        return (text[: member.value_start] + value + text[member.value_end :]).encode()
-    close = text.rindex("}")
-    comma = "," if members else ""
-    return f'{text[:close]}{comma}"{FIELD}":{value}{text[close:]}'.encode()
+    return scope(text, members, secret)[1].encode()
 
 
 def _skip(text: str, index: int) -> int:
@@ -287,9 +336,12 @@ __all__ = [
     "FIELD",
     "MODEL_FIELD",
     "Member",
+    "derive",
     "has_duplicates",
     "inject",
     "path_eligible",
     "resolve",
     "scan_object",
+    "scope",
+    "utf8",
 ]

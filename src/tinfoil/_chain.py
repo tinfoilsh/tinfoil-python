@@ -207,8 +207,8 @@ class AsyncReplay(httpx.AsyncBaseTransport):
 
 
 def _injected(request: httpx.Request, secret: str) -> httpx.Request:
-    """``request`` with the client-level secret in its body, or ``request`` itself when the body is forwarded
-    unchanged. The body must have been read."""
+    """``request`` with the values derived from its root secret in its body, ``secret`` being the client-level
+    one, or ``request`` itself when the body is forwarded unchanged. The body must have been read."""
     body = _cachesecret.inject(request.content, secret)
     if body is None:
         return request
@@ -219,10 +219,10 @@ def _injected(request: httpx.Request, secret: str) -> httpx.Request:
 
 
 class CacheSecretInjector(httpx.BaseTransport):
-    """Injects the client-level ``user_cache_secret`` into the bodies of the requests that carry it. It sits
-    above the sealing transport, so the field is added before the body is sealed, and above the replay, so a
-    replay re-sends the injected body. A non-empty or non-string field already present is never overwritten; an
-    empty string is replaced with the client-level secret."""
+    """Sets the ``user_cache_secret`` and ``cache_salt`` members of the bodies of the requests that carry them to
+    the values derived from the request's root secret: the body's own non-empty string ``user_cache_secret``, and
+    otherwise the client-level secret. It sits above the sealing transport, so the members are set before the body
+    is sealed, and above the replay, so a replay re-sends the injected body."""
 
     def __init__(self, next_transport: httpx.BaseTransport, secret: str) -> None:
         self._next = next_transport
